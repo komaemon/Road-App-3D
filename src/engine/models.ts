@@ -1,8 +1,7 @@
 import * as THREE from 'three';
 import type { FlowerPalette, GuardrailColor, SeasonMode } from '../types/config';
 import {
-  buildFabricTexture,
-  buildHairCapTexture,
+  buildPedestrianCardTextures,
   buildPedSignalIconTexture,
   buildRadialGlowTexture,
   buildUmbrellaCanopyTexture,
@@ -60,13 +59,17 @@ export interface SharedBarkTextures {
 
 export interface SharedPropTextures {
   housingMetal?: { map: THREE.Texture; roughnessMap?: THREE.Texture };
-  galvanized?: { map: THREE.Texture; roughnessMap?: THREE.Texture };
+  galvanized?: { map: THREE.Texture; roughnessMap?: THREE.Texture; normalMap?: THREE.Texture };
+  streetLampOptic?: { map: THREE.Texture; emissiveMap: THREE.Texture; roughnessMap: THREE.Texture };
+  guardrail?: { map: THREE.Texture; roughnessMap?: THREE.Texture; normalMap?: THREE.Texture };
   concrete?: { map: THREE.Texture; roughnessMap?: THREE.Texture };
-  planterFrame?: { map: THREE.Texture; roughnessMap?: THREE.Texture };
+  planterFrame?: { map: THREE.Texture; roughnessMap?: THREE.Texture; normalMap?: THREE.Texture };
   soil?: THREE.Texture;
   cubicleFront?: THREE.Texture;
   fabricOverride?: THREE.Texture;
   umbrellaOverride?: THREE.Texture;
+  headOverride?: THREE.Texture;
+  shoeOverride?: THREE.Texture;
 }
 
 export interface VehicleSignalRig {
@@ -82,7 +85,7 @@ export interface VehicleSignalRig {
     yellow: THREE.MeshBasicMaterial;
     green: THREE.MeshBasicMaterial;
   };
-  setPhase: (phase: 'green' | 'yellow' | 'red') => void;
+  setPhase: (phase: 'green' | 'yellow' | 'red', glowMul?: number) => void;
   setTilt: (radUp: number) => void;
   dispose: () => void;
 }
@@ -123,10 +126,12 @@ export function createVehicleTrafficLightRig(
     envMapIntensity: 0.75,
   });
   const visorMat = new THREE.MeshStandardMaterial({
-    color: 0x13171b,
-    roughness: 0.82,
-    metalness: 0.22,
-    envMapIntensity: 0.55,
+    color: 0x111519,
+    map: propTex?.housingMetal?.map || null,
+    roughnessMap: propTex?.housingMetal?.roughnessMap || null,
+    roughness: propTex?.housingMetal?.roughnessMap ? 1.0 : 0.84,
+    metalness: 0.28,
+    envMapIntensity: 0.52,
     side: THREE.DoubleSide,
   });
   const concreteMat = new THREE.MeshStandardMaterial({
@@ -369,14 +374,15 @@ export function createVehicleTrafficLightRig(
     tiltPivot.add(topBead);
   }
 
-  const setPhase = (phase: 'green' | 'yellow' | 'red') => {
+  const setPhase = (phase: 'green' | 'yellow' | 'red', glowMul = 1.0) => {
     const keys: Array<'green' | 'yellow' | 'red'> = ['green', 'yellow', 'red'];
+    const g = THREE.MathUtils.clamp(glowMul, 0, 2.0);
     for (const k of keys) {
       const on = k === phase;
-      // Non-blown-out optical core with crisp dark smoked glass when OFF
-      lenses[k].emissiveIntensity = on ? 1.55 : 0.02;
-      lenses[k].color.setHex(on ? 0xe5eaee : 0x5c6268);
-      halos[k].opacity = on ? 0.18 : 0.0;
+      // Non-blown-out optical core with crisp dark smoked glass when OFF; adapts cleanly at masterBrightness=0
+      lenses[k].emissiveIntensity = on ? 1.55 * g : 0.02 * g;
+      lenses[k].color.setHex(on ? (g < 0.4 ? 0x626a72 : 0xe5eaee) : 0x5c6268);
+      halos[k].opacity = on ? 0.18 * THREE.MathUtils.clamp(g, 0, 1.35) : 0.0;
     }
   };
 
@@ -400,7 +406,7 @@ export function createVehicleTrafficLightRig(
 export interface PedSignalRig {
   group: THREE.Group;
   tiltPivot: THREE.Group;
-  setState: (state: 'walk' | 'blink' | 'stop', blinkOn: boolean) => void;
+  setState: (state: 'walk' | 'blink' | 'stop', blinkOn: boolean, glowMul?: number) => void;
   setTilt: (radUp: number) => void;
   dispose: () => void;
 }
@@ -596,15 +602,19 @@ export function createPedestrianSignalRig(
   tiltPivot.add(walkHalo);
   disposables.push(haloGeo, stopHaloMat, walkHaloMat);
 
-  const setState = (state: 'walk' | 'blink' | 'stop', blinkOn: boolean) => {
+  const setState = (state: 'walk' | 'blink' | 'stop', blinkOn: boolean, glowMul = 1.0) => {
+    const g = THREE.MathUtils.clamp(glowMul, 0, 2.0);
     const walkLit = state === 'walk' || (state === 'blink' && blinkOn);
     const stopLit = state === 'stop';
-    walkMat.emissiveIntensity = walkLit ? 1.38 : 0.03;
-    walkMat.color.setHex(walkLit ? 0xe6ecee : 0x454c54);
-    stopMat.emissiveIntensity = stopLit ? 1.38 : 0.03;
-    stopMat.color.setHex(stopLit ? 0xe6ecee : 0x454c54);
-    walkHaloMat.opacity = walkLit ? 0.16 : 0.0;
-    stopHaloMat.opacity = stopLit ? 0.16 : 0.0;
+    walkMat.emissiveIntensity = walkLit ? 1.38 * g : 0.03 * g;
+    walkMat.color.setHex(walkLit ? (g < 0.4 ? 0x606870 : 0xe6ecee) : 0x454c54);
+    stopMat.emissiveIntensity = stopLit ? 1.38 * g : 0.03 * g;
+    stopMat.color.setHex(stopLit ? (g < 0.4 ? 0x606870 : 0xe6ecee) : 0x454c54);
+    walkHaloMat.opacity = walkLit ? 0.16 * THREE.MathUtils.clamp(g, 0, 1.35) : 0.0;
+    stopHaloMat.opacity = stopLit ? 0.16 * THREE.MathUtils.clamp(g, 0, 1.35) : 0.0;
+    const dotDim = THREE.MathUtils.clamp(g, 0.08, 1.0);
+    dotMatStop.color.setHex(0xf24236).multiplyScalar(dotDim);
+    dotMatWalk.color.setHex(0x1de3d8).multiplyScalar(dotDim);
     topDotWalk.visible = walkLit;
     topDotStop.visible = stopLit;
   };
@@ -855,20 +865,25 @@ export function createPlanter(
   const wallT = 0.056;
 
   const frameTex = propTex?.planterFrame || propTex?.concrete;
+  const frameNormal = propTex?.planterFrame?.normalMap || null;
   const wallTint = propTex?.planterFrame ? 0xffffff : THREE.MathUtils.lerp(0x9a9ea0, 0x5c6266, wetness * 0.5);
   const wallMat = new THREE.MeshStandardMaterial({
     color: wallTint,
     map: frameTex?.map || null,
     roughnessMap: frameTex?.roughnessMap || null,
+    normalMap: frameNormal,
+    normalScale: new THREE.Vector2(0.85, 0.85),
     roughness: frameTex?.roughnessMap ? 1.0 : THREE.MathUtils.lerp(0.94, 0.58, wetness),
     metalness: 0.04,
     envMapIntensity: 0.24,
   });
-  const rimTint = propTex?.planterFrame ? 0xdcdedd : THREE.MathUtils.lerp(0x8c9092, 0x565c60, wetness * 0.5);
+  const rimTint = propTex?.planterFrame ? 0xd8dadb : THREE.MathUtils.lerp(0x8c9092, 0x565c60, wetness * 0.5);
   const rimMat = new THREE.MeshStandardMaterial({
     color: rimTint,
     map: frameTex?.map || null,
     roughnessMap: frameTex?.roughnessMap || null,
+    normalMap: frameNormal,
+    normalScale: new THREE.Vector2(0.7, 0.7),
     roughness: frameTex?.roughnessMap ? 1.0 : THREE.MathUtils.lerp(0.9, 0.52, wetness),
     metalness: 0.04,
     envMapIntensity: 0.26,
@@ -907,13 +922,13 @@ export function createPlanter(
   group.add(lipF, lipB, lipL, lipR);
   disposables.push(lipFBGeo, lipLRGeo);
 
-  // Recessed organic soil bed with procedural soil/mulch texture
+  // Recessed organic soil bed with procedural soil/mulch/fallen-leaf texture
   const soilMat = new THREE.MeshStandardMaterial({
     color: propTex?.soil ? 0xffffff : snowAmount > 0.35 ? 0xd8e0e8 : wetness > 0.4 ? 0x221912 : 0x3f2e22,
     map: propTex?.soil || null,
     roughness: THREE.MathUtils.lerp(0.98, 0.68, wetness),
     metalness: 0,
-    envMapIntensity: 0.35,
+    envMapIntensity: 0.32,
   });
   const soilGeo = new THREE.BoxGeometry(len - wallT * 2 - 0.01, 0.06, wid - wallT * 2 - 0.01);
   const soil = new THREE.Mesh(soilGeo, soilMat);
@@ -937,28 +952,41 @@ export function createPlanter(
       alphaTest: 0.38,
     });
 
-    // 3 lengthwise vertical crossed botanical strips (rich volume from oblique angles)
-    const vStripGeo = new THREE.PlaneGeometry(len - 0.14, 0.42);
+    // 4 lengthwise vertical crossed botanical strips (rich volume from oblique angles)
+    const vStripGeo = new THREE.PlaneGeometry(len - 0.14, 0.44);
     disposables.push(cardMat, depthMat, vStripGeo);
-    for (let s = 0; s < 3; s++) {
+    for (let s = 0; s < 4; s++) {
       const strip = new THREE.Mesh(vStripGeo, cardMat);
       strip.customDepthMaterial = depthMat;
-      strip.position.set(0, wallH + 0.14, (s - 1) * 0.16);
-      strip.rotation.x = (s - 1) * 0.24;
+      strip.position.set(0, wallH + 0.14 + (s % 2) * 0.03, (s - 1.5) * 0.13);
+      strip.rotation.x = (s - 1.5) * 0.2;
       strip.castShadow = true;
       strip.receiveShadow = true;
       group.add(strip);
     }
 
-    // 2 gentle tilted top-down foliage/blossom cards (lush natural 90° top-down view)
+    // 2 short end-cap cross strips so side angles never appear paper-thin
+    const eStripGeo = new THREE.PlaneGeometry(wid * 0.84, 0.38);
+    disposables.push(eStripGeo);
+    for (const ex of [-0.66, 0.66]) {
+      const endCard = new THREE.Mesh(eStripGeo, cardMat);
+      endCard.customDepthMaterial = depthMat;
+      endCard.position.set(ex, wallH + 0.14, 0);
+      endCard.rotation.y = Math.PI * 0.5 + (rng() - 0.5) * 0.16;
+      endCard.castShadow = true;
+      endCard.receiveShadow = true;
+      group.add(endCard);
+    }
+
+    // 3 gentle tilted top-down foliage/blossom cards (lush overlapping petal depth from 90° top-down)
     const hCardGeo = new THREE.PlaneGeometry(len - 0.12, wid * 0.88);
     disposables.push(hCardGeo);
-    for (let h = 0; h < 2; h++) {
+    for (let h = 0; h < 3; h++) {
       const topCard = new THREE.Mesh(hCardGeo, cardMat);
       topCard.customDepthMaterial = depthMat;
-      topCard.position.set((rng() - 0.5) * 0.08, wallH + 0.12 + h * 0.085, (rng() - 0.5) * 0.05);
-      topCard.rotation.x = -Math.PI * 0.5 + (h === 0 ? 0.12 : -0.1);
-      topCard.rotation.z = (h === 0 ? 0.03 : -0.04);
+      topCard.position.set((rng() - 0.5) * 0.1, wallH + 0.09 + h * 0.075, (rng() - 0.5) * 0.06);
+      topCard.rotation.x = -Math.PI * 0.5 + (h - 1) * 0.11;
+      topCard.rotation.z = (h - 1) * 0.035;
       topCard.castShadow = true;
       topCard.receiveShadow = true;
       group.add(topCard);
@@ -1001,27 +1029,38 @@ export function createGuardrailRun(
   const beamColor = new THREE.Color(baseHex).multiplyScalar(wetMul);
 
   const isGalv = colorStyle === 'galvanized';
+  const grTex = propTex?.guardrail;
   const beamMat = new THREE.MeshStandardMaterial({
-    color: beamColor,
-    map: isGalv ? propTex?.galvanized?.map || null : null,
-    roughnessMap: isGalv ? propTex?.galvanized?.roughnessMap || null : null,
-    roughness: isGalv ? (propTex?.galvanized?.roughnessMap ? 1.0 : 0.44) : THREE.MathUtils.lerp(0.62, 0.34, wet),
-    metalness: isGalv ? 0.68 : colorStyle === 'dark' ? 0.42 : 0.16,
-    envMapIntensity: colorStyle === 'white' ? 0.35 : 0.58,
+    color: grTex?.map ? 0xffffff : beamColor,
+    map: grTex?.map || (isGalv ? propTex?.galvanized?.map || null : null),
+    roughnessMap: grTex?.roughnessMap || (isGalv ? propTex?.galvanized?.roughnessMap || null : null),
+    normalMap: grTex?.normalMap || null,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughness: grTex?.roughnessMap
+      ? 1.0
+      : isGalv
+        ? propTex?.galvanized?.roughnessMap
+          ? 1.0
+          : 0.44
+        : THREE.MathUtils.lerp(0.62, 0.34, wet),
+    metalness: isGalv ? 0.68 : colorStyle === 'dark' ? 0.44 : 0.18,
+    envMapIntensity: colorStyle === 'white' ? 0.36 : 0.58,
   });
   const postMat = new THREE.MeshStandardMaterial({
-    color: beamColor.clone().multiplyScalar(0.84),
+    color: beamColor.clone().multiplyScalar(0.82),
     map: propTex?.galvanized?.map || null,
-    roughness: THREE.MathUtils.lerp(0.56, 0.36, wet),
-    metalness: isGalv ? 0.66 : 0.32,
+    roughnessMap: propTex?.galvanized?.roughnessMap || null,
+    roughness: propTex?.galvanized?.roughnessMap ? 1.0 : THREE.MathUtils.lerp(0.58, 0.36, wet),
+    metalness: isGalv ? 0.66 : 0.34,
     envMapIntensity: 0.46,
   });
+  // Slightly dulled / road-aged retro-reflector delineators
   const reflectorMat = new THREE.MeshStandardMaterial({
-    color: 0xe6a628,
-    emissive: 0xd98a18,
-    emissiveIntensity: 0.25,
-    roughness: 0.22,
-    metalness: 0.12,
+    color: 0xd49622,
+    emissive: 0xc27b14,
+    emissiveIntensity: 0.18,
+    roughness: 0.36,
+    metalness: 0.14,
   });
   disposables.push(beamMat, postMat, reflectorMat);
 
@@ -1032,11 +1071,12 @@ export function createGuardrailRun(
     const aoMat = new THREE.MeshBasicMaterial({
       color: 0x05070a,
       transparent: true,
-      opacity: 0.24,
+      opacity: 0.28,
       depthWrite: false,
     });
     const ao = new THREE.Mesh(aoGeo, aoMat);
     ao.position.y = 0.008;
+    ao.frustumCulled = false;
     group.add(ao);
     disposables.push(aoGeo, aoMat);
   }
@@ -1066,9 +1106,23 @@ export function createGuardrailRun(
   // Extrude builds along +Z; rotate so beam spans along X centered at 0
   beamGeo.rotateY(Math.PI / 2);
   beamGeo.translate(-length * 0.5, beamY, 0);
+
+  // Align planar UVs along beam length (splice seam every 4.0m) & bottom-to-top mud splash
+  const pos = beamGeo.attributes.position;
+  const uvAttr = beamGeo.attributes.uv;
+  if (uvAttr) {
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      uvAttr.setXY(i, (x + length * 0.5) / 4.0, (y - (beamY - h2)) / beamH);
+    }
+    uvAttr.needsUpdate = true;
+  }
+
   const beam = new THREE.Mesh(beamGeo, beamMat);
   beam.castShadow = true;
   beam.receiveShadow = true;
+  beam.frustumCulled = false;
   group.add(beam);
   disposables.push(beamGeo);
 
@@ -1080,6 +1134,7 @@ export function createGuardrailRun(
     cap.position.set(end * (length * 0.5), beamY, 0.01);
     cap.rotation.y = end > 0 ? 0 : Math.PI;
     cap.castShadow = true;
+    cap.frustumCulled = false;
     group.add(cap);
   }
 
@@ -1095,31 +1150,47 @@ export function createGuardrailRun(
     const snowStrip = new THREE.Mesh(snowGeo, snowMat);
     snowStrip.position.set(0, beamY + h2 + 0.014, 0.01);
     snowStrip.receiveShadow = true;
+    snowStrip.frustumCulled = false;
     group.add(snowStrip);
     disposables.push(snowMat, snowGeo);
   }
 
-  // Support posts every ~2.0m + small retro-reflectors every 4.0m
+  // Support posts every ~2.0m + small retro-reflectors every 4.0m (instanced for minimal draw calls)
   const postStep = 2.0;
   const postCount = Math.max(2, Math.round(length / postStep) + 1);
   const postGeo = new THREE.CylinderGeometry(0.044, 0.048, height * 0.92, 10);
   const refGeo = new THREE.BoxGeometry(0.06, 0.09, 0.025);
   disposables.push(postGeo, refGeo);
 
+  const postInst = new THREE.InstancedMesh(postGeo, postMat, postCount);
+  postInst.castShadow = true;
+  postInst.receiveShadow = true;
+  postInst.frustumCulled = false;
+
+  const refIndices: number[] = [];
+  const dummy = new THREE.Object3D();
   for (let i = 0; i < postCount; i++) {
     const px = -length * 0.5 + (i / (postCount - 1)) * length;
-    const post = new THREE.Mesh(postGeo, postMat);
-    post.position.set(px, height * 0.46, 0.055);
-    post.castShadow = true;
-    post.receiveShadow = true;
-    group.add(post);
-
+    dummy.position.set(px, height * 0.46, 0.055);
+    dummy.updateMatrix();
+    postInst.setMatrixAt(i, dummy.matrix);
     if (i % 2 === 0 || i === 0 || i === postCount - 1) {
-      const ref = new THREE.Mesh(refGeo, reflectorMat);
-      ref.position.set(px, beamY, -0.045);
-      group.add(ref);
+      refIndices.push(i);
     }
   }
+  postInst.instanceMatrix.needsUpdate = true;
+  group.add(postInst);
+
+  const refInst = new THREE.InstancedMesh(refGeo, reflectorMat, refIndices.length);
+  refInst.frustumCulled = false;
+  refIndices.forEach((postIdx, rIdx) => {
+    const px = -length * 0.5 + (postIdx / (postCount - 1)) * length;
+    dummy.position.set(px, beamY, -0.045);
+    dummy.updateMatrix();
+    refInst.setMatrixAt(rIdx, dummy.matrix);
+  });
+  refInst.instanceMatrix.needsUpdate = true;
+  group.add(refInst);
 
   return { group, dispose: () => disposables.forEach((d) => d.dispose()) };
 }
@@ -1352,93 +1423,405 @@ export function createCubicle(
   return { group, dispose: () => disposables.forEach((d) => d.dispose()) };
 }
 
-/** Creates a slender curved Japanese LED streetlight */
+export interface StreetLightRig {
+  group: THREE.Group;
+  headLocalOffset: THREE.Vector3;
+  setLit: (on: boolean, power?: number, nightMix?: number, wetness?: number) => void;
+  dispose: () => void;
+}
+
+/**
+ * Creates a photorealistic Japanese LED streetlight matching the traffic signal craftsmanship:
+ * concrete plinth, galvanized flange & hex anchor bolts, stepped tapered column with inspection hatch,
+ * curved gooseneck tube arm with clamp collars & gusset reinforcement ribs, beveled die-cast aluminum
+ * luminaire housing with cooling fins & rain-hood visor, multi-cell parabolic LED reflector optics,
+ * dark smoked glass dome, restrained optical halo, and wet-responsive ground light pool.
+ */
 export function createStreetLight(
   lit: boolean,
   glowTex: THREE.Texture,
   propTex?: SharedPropTextures,
-): {
-  group: THREE.Group;
-  setLit: (on: boolean) => void;
-  dispose: () => void;
-} {
+): StreetLightRig {
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
 
-  const metalMat = new THREE.MeshStandardMaterial({
-    color: propTex?.galvanized ? 0x9aa2aa : 0x67707a,
+  const poleMat = new THREE.MeshStandardMaterial({
+    color: propTex?.galvanized ? 0xaab0b6 : 0x7c848c,
     map: propTex?.galvanized?.map || null,
     roughnessMap: propTex?.galvanized?.roughnessMap || null,
-    roughness: 0.45,
+    normalMap: propTex?.galvanized?.normalMap || null,
+    normalScale: new THREE.Vector2(0.42, 0.42),
+    roughness: propTex?.galvanized?.roughnessMap ? 1.0 : 0.42,
     metalness: 0.72,
-    envMapIntensity: 0.78,
+    envMapIntensity: 0.85,
   });
-  const lampMat = new THREE.MeshStandardMaterial({
-    color: lit ? 0xfbf0d4 : 0xb4bcc4,
-    emissive: 0xffd584,
-    emissiveIntensity: lit ? 1.95 : 0,
-    roughness: 0.24,
+  const housingMat = new THREE.MeshStandardMaterial({
+    color: propTex?.housingMetal ? 0xffffff : 0x262c34,
+    map: propTex?.housingMetal?.map || null,
+    roughnessMap: propTex?.housingMetal?.roughnessMap || null,
+    roughness: propTex?.housingMetal?.roughnessMap ? 1.0 : 0.46,
+    metalness: 0.58,
+    envMapIntensity: 0.76,
   });
-  const poolMat = new THREE.MeshBasicMaterial({
-    map: glowTex,
-    color: 0xffdaa0,
+  const visorMat = new THREE.MeshStandardMaterial({
+    color: 0x111519,
+    map: propTex?.housingMetal?.map || null,
+    roughnessMap: propTex?.housingMetal?.roughnessMap || null,
+    roughness: propTex?.housingMetal?.roughnessMap ? 1.0 : 0.82,
+    metalness: 0.28,
+    envMapIntensity: 0.5,
+  });
+  const concreteMat = new THREE.MeshStandardMaterial({
+    color: propTex?.concrete ? 0xd8dce0 : 0x8d9399,
+    map: propTex?.concrete?.map || null,
+    roughnessMap: propTex?.concrete?.roughnessMap || null,
+    roughness: propTex?.concrete?.roughnessMap ? 1.0 : 0.92,
+    metalness: 0.02,
+    envMapIntensity: 0.48,
+  });
+  const boltMat = new THREE.MeshStandardMaterial({
+    color: 0x3e454d,
+    roughness: 0.44,
+    metalness: 0.76,
+    envMapIntensity: 0.8,
+  });
+  const gasketMat = new THREE.MeshStandardMaterial({
+    color: 0x0b0e12,
+    roughness: 0.82,
+    metalness: 0.16,
+  });
+  const opticSet = propTex?.streetLampOptic;
+  const opticMat = new THREE.MeshStandardMaterial({
+    color: lit ? 0xf8e9cc : 0x262d36,
+    map: opticSet?.map || null,
+    emissive: 0xffd082,
+    emissiveMap: opticSet?.emissiveMap || null,
+    emissiveIntensity: lit ? 0.95 : 0,
+    roughnessMap: opticSet?.roughnessMap || null,
+    roughness: opticSet?.roughnessMap ? 1.0 : 0.28,
+    metalness: 0.35,
+    envMapIntensity: 0.92,
+  });
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x161b22,
+    roughness: 0.06,
+    metalness: 0.12,
     transparent: true,
-    opacity: lit ? 0.22 : 0,
+    opacity: 0.32,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 1.05,
+    depthWrite: false,
+  });
+  const haloMat = new THREE.MeshBasicMaterial({
+    map: glowTex,
+    color: 0xffd792,
+    transparent: true,
+    opacity: lit ? 0.14 : 0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
-  disposables.push(metalMat, lampMat, poolMat);
+  const poolMat = new THREE.MeshBasicMaterial({
+    map: glowTex,
+    color: 0xffd99a,
+    transparent: true,
+    opacity: lit ? 0.14 : 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  disposables.push(
+    poleMat,
+    housingMat,
+    visorMat,
+    concreteMat,
+    boltMat,
+    gasketMat,
+    opticMat,
+    glassMat,
+    haloMat,
+    poolMat,
+  );
 
-  const poleGeo = new THREE.CylinderGeometry(0.06, 0.1, 6.2, 10);
-  const pole = new THREE.Mesh(poleGeo, metalMat);
-  pole.position.y = 3.1;
-  pole.castShadow = true;
-  group.add(pole);
+  // Subtle ground contact AO shadow disc around plinth
+  const aoGeo = new THREE.PlaneGeometry(1.06, 1.06);
+  aoGeo.rotateX(-Math.PI / 2);
+  const aoMat = new THREE.MeshBasicMaterial({
+    map: glowTex,
+    color: 0x05070a,
+    transparent: true,
+    opacity: 0.36,
+    depthWrite: false,
+  });
+  const ao = new THREE.Mesh(aoGeo, aoMat);
+  ao.position.y = 0.008;
+  group.add(ao);
+  disposables.push(aoGeo, aoMat);
 
-  const armGeo = new THREE.CylinderGeometry(0.04, 0.055, 1.9, 8);
-  armGeo.rotateX(Math.PI / 2);
-  const arm = new THREE.Mesh(armGeo, metalMat);
-  arm.position.set(0, 6.18, -0.9);
+  // Chamfered concrete plinth pad
+  const plinthGeo = new THREE.CylinderGeometry(0.19, 0.24, 0.12, 14);
+  const plinth = new THREE.Mesh(plinthGeo, concreteMat);
+  plinth.position.y = 0.06;
+  plinth.castShadow = true;
+  plinth.receiveShadow = true;
+  group.add(plinth);
+  disposables.push(plinthGeo);
+
+  // Galvanized base mounting flange + 4 hex anchor bolts & washers
+  const flangeGeo = new THREE.CylinderGeometry(0.155, 0.165, 0.04, 14);
+  const flange = new THREE.Mesh(flangeGeo, poleMat);
+  flange.position.y = 0.14;
+  flange.castShadow = true;
+  group.add(flange);
+  disposables.push(flangeGeo);
+
+  const washerGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.01, 10);
+  const boltGeo = new THREE.CylinderGeometry(0.013, 0.013, 0.036, 6);
+  disposables.push(washerGeo, boltGeo);
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + Math.PI * 0.25;
+    const bx = Math.cos(a) * 0.118;
+    const bz = Math.sin(a) * 0.118;
+    const washer = new THREE.Mesh(washerGeo, boltMat);
+    washer.position.set(bx, 0.164, bz);
+    group.add(washer);
+    const bolt = new THREE.Mesh(boltGeo, boltMat);
+    bolt.position.set(bx, 0.178, bz);
+    group.add(bolt);
+  }
+
+  // Stepped lower pole sleeve + decorative collar splice
+  const lowerPoleGeo = new THREE.CylinderGeometry(0.088, 0.108, 1.55, 16);
+  const lowerPole = new THREE.Mesh(lowerPoleGeo, poleMat);
+  lowerPole.position.y = 0.92;
+  lowerPole.castShadow = true;
+  lowerPole.receiveShadow = true;
+  group.add(lowerPole);
+  disposables.push(lowerPoleGeo);
+
+  const spliceCollarGeo = new THREE.CylinderGeometry(0.098, 0.102, 0.09, 16);
+  const spliceCollar = new THREE.Mesh(spliceCollarGeo, boltMat);
+  spliceCollar.position.y = 1.7;
+  group.add(spliceCollar);
+  disposables.push(spliceCollarGeo);
+
+  // Lower inspection access hatch door + security latch bolt
+  const hatchGeo = new THREE.BoxGeometry(0.09, 0.42, 0.032);
+  const hatch = new THREE.Mesh(hatchGeo, boltMat);
+  hatch.position.set(0, 0.92, -0.095);
+  group.add(hatch);
+  const latchGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.02, 6);
+  latchGeo.rotateX(Math.PI / 2);
+  const latch = new THREE.Mesh(latchGeo, poleMat);
+  latch.position.set(0.022, 1.06, -0.112);
+  group.add(latch);
+  disposables.push(hatchGeo, latchGeo);
+
+  // Upper tapered galvanized steel shaft
+  const upperPoleGeo = new THREE.CylinderGeometry(0.056, 0.086, 4.18, 16);
+  const upperPole = new THREE.Mesh(upperPoleGeo, poleMat);
+  upperPole.position.y = 3.79;
+  upperPole.castShadow = true;
+  upperPole.receiveShadow = true;
+  group.add(upperPole);
+  disposables.push(upperPoleGeo);
+
+  const capGeo = new THREE.SphereGeometry(0.064, 12, 8);
+  const cap = new THREE.Mesh(capGeo, poleMat);
+  cap.position.y = 5.9;
+  group.add(cap);
+  disposables.push(capGeo);
+
+  // Arm root clamping collars & triangular gusset reinforcement rib
+  const armBaseY = 5.56;
+  const armCollarGeo = new THREE.CylinderGeometry(0.084, 0.088, 0.14, 14);
+  const collarTop = new THREE.Mesh(armCollarGeo, boltMat);
+  collarTop.position.set(0, armBaseY + 0.04, 0);
+  group.add(collarTop);
+  const collarLow = new THREE.Mesh(armCollarGeo, boltMat);
+  collarLow.position.set(0, armBaseY - 0.56, 0);
+  group.add(collarLow);
+  disposables.push(armCollarGeo);
+
+  const armBoltGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.19, 6);
+  armBoltGeo.rotateZ(Math.PI / 2);
+  const armBoltTop = new THREE.Mesh(armBoltGeo, poleMat);
+  armBoltTop.position.set(0, armBaseY + 0.04, -0.075);
+  group.add(armBoltTop);
+  const armBoltLow = new THREE.Mesh(armBoltGeo, poleMat);
+  armBoltLow.position.set(0, armBaseY - 0.56, -0.075);
+  group.add(armBoltLow);
+  disposables.push(armBoltGeo);
+
+  // Curved gooseneck cantilever arm extending over the roadway (-Z)
+  const armCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, armBaseY, 0.0),
+    new THREE.Vector3(0, armBaseY + 0.34, -0.58),
+    new THREE.Vector3(0, armBaseY + 0.58, -1.28),
+    new THREE.Vector3(0, armBaseY + 0.64, -1.96),
+  ]);
+  const armGeo = new THREE.TubeGeometry(armCurve, 18, 0.042, 10, false);
+  const arm = new THREE.Mesh(armGeo, poleMat);
   arm.castShadow = true;
   group.add(arm);
+  disposables.push(armGeo);
 
-  const headGeo = new THREE.BoxGeometry(0.32, 0.12, 0.56);
-  const head = new THREE.Mesh(headGeo, metalMat);
-  head.position.set(0, 6.18, -1.85);
-  head.castShadow = true;
-  group.add(head);
+  // Diagonal gusset reinforcement brace strut + stamped rib plate at arm root
+  const braceLen = Math.hypot(0.86, 0.9);
+  const braceGeo = new THREE.CylinderGeometry(0.018, 0.022, braceLen, 10);
+  const brace = new THREE.Mesh(braceGeo, poleMat);
+  brace.position.set(0, armBaseY - 0.1, -0.42);
+  brace.rotation.x = Math.atan2(0.86, 0.9);
+  brace.castShadow = true;
+  group.add(brace);
+  disposables.push(braceGeo);
 
-  const lensGeo = new THREE.PlaneGeometry(0.24, 0.42);
-  lensGeo.rotateX(Math.PI / 2);
-  const lens = new THREE.Mesh(lensGeo, lampMat);
-  lens.position.set(0, 6.115, -1.85);
-  group.add(lens);
+  const gussetShape = new THREE.Shape();
+  gussetShape.moveTo(0, 0);
+  gussetShape.lineTo(0.42, 0.24);
+  gussetShape.lineTo(0, -0.34);
+  gussetShape.closePath();
+  const gussetGeo = new THREE.ExtrudeGeometry(gussetShape, {
+    depth: 0.018,
+    bevelEnabled: false,
+  });
+  gussetGeo.rotateY(Math.PI / 2);
+  const gusset = new THREE.Mesh(gussetGeo, boltMat);
+  gusset.position.set(-0.009, armBaseY + 0.02, -0.05);
+  group.add(gusset);
+  disposables.push(gussetGeo);
 
-  const poolGeo = new THREE.PlaneGeometry(7.2, 7.2);
+  // Swivel spigot coupler joining arm tip to die-cast aluminum luminaire head
+  const headCenterY = armBaseY + 0.63;
+  const headCenterZ = -2.14;
+  const headLocalOffset = new THREE.Vector3(0, headCenterY - 0.08, headCenterZ);
+
+  const spigotGeo = new THREE.CylinderGeometry(0.052, 0.058, 0.24, 12);
+  spigotGeo.rotateX(Math.PI / 2);
+  const spigot = new THREE.Mesh(spigotGeo, boltMat);
+  spigot.position.set(0, headCenterY + 0.01, -1.9);
+  group.add(spigot);
+  disposables.push(spigotGeo);
+
+  // Sleek beveled die-cast aluminum cobra/LED luminaire housing
+  const headW = 0.42;
+  const headH = 0.135;
+  const headD = 0.68;
+  const housingGeo = buildRoundedHousingGeometry(headW, headD, headH, 0.11);
+  housingGeo.rotateX(Math.PI / 2);
+  const housing = new THREE.Mesh(housingGeo, housingMat);
+  housing.position.set(0, headCenterY + 0.03, headCenterZ);
+  housing.castShadow = true;
+  housing.receiveShadow = true;
+  group.add(housing);
+  disposables.push(housingGeo);
+
+  // Upper heat-sink cooling fins (visible from top-down camera!)
+  const finGeo = new THREE.BoxGeometry(0.022, 0.032, headD * 0.66);
+  disposables.push(finGeo);
+  for (let i = -3; i <= 3; i++) {
+    const fin = new THREE.Mesh(finGeo, visorMat);
+    fin.position.set(i * 0.044, headCenterY + 0.102, headCenterZ + 0.03);
+    group.add(fin);
+  }
+
+  // Dark anodized rear cap seam + top photocell twilight sensor dome
+  const photoCellGeo = new THREE.CylinderGeometry(0.024, 0.028, 0.052, 10);
+  const photoCell = new THREE.Mesh(photoCellGeo, gasketMat);
+  photoCell.position.set(0, headCenterY + 0.125, headCenterZ + 0.18);
+  group.add(photoCell);
+  disposables.push(photoCellGeo);
+
+  // Recessed gasket bezel frame + rain-drip hood lip (庇/baffle) beneath housing
+  const hoodGeo = new THREE.BoxGeometry(headW * 1.03, 0.042, headD * 0.96);
+  const hood = new THREE.Mesh(hoodGeo, visorMat);
+  hood.position.set(0, headCenterY - 0.036, headCenterZ);
+  hood.castShadow = true;
+  group.add(hood);
+  disposables.push(hoodGeo);
+
+  // Deep front/side baffle lip shielding glare from pedestrian eyes
+  const lipGeo = new THREE.BoxGeometry(headW * 1.02, 0.045, 0.024);
+  const lipF = new THREE.Mesh(lipGeo, visorMat);
+  lipF.position.set(0, headCenterY - 0.064, headCenterZ - headD * 0.45);
+  group.add(lipF);
+  const lipB = new THREE.Mesh(lipGeo, visorMat);
+  lipB.position.set(0, headCenterY - 0.064, headCenterZ + headD * 0.45);
+  group.add(lipB);
+  disposables.push(lipGeo);
+
+  // Recessed multi-cell LED parabolic reflector optic plate
+  const opticGeo = new THREE.PlaneGeometry(0.32, 0.56);
+  opticGeo.rotateX(Math.PI / 2);
+  const optic = new THREE.Mesh(opticGeo, opticMat);
+  optic.position.set(0, headCenterY - 0.058, headCenterZ);
+  group.add(optic);
+
+  // Smoked protective optical glass cover dome
+  const glassGeo = new THREE.PlaneGeometry(0.33, 0.57);
+  glassGeo.rotateX(Math.PI / 2);
+  const glass = new THREE.Mesh(glassGeo, glassMat);
+  glass.position.set(0, headCenterY - 0.063, headCenterZ);
+  glass.renderOrder = 2;
+  group.add(glass);
+
+  // Subtle glare halo beneath luminaire optics
+  const haloGeo = new THREE.PlaneGeometry(2.15, 2.55);
+  haloGeo.rotateX(Math.PI / 2);
+  const halo = new THREE.Mesh(haloGeo, haloMat);
+  halo.position.set(0, headCenterY - 0.14, headCenterZ);
+  halo.renderOrder = 3;
+  group.add(halo);
+
+  // Soft projected ground light pool (supplements real pooled SpotLights for distant horizon lamps)
+  const poolGeo = new THREE.PlaneGeometry(9.6, 8.8);
   poolGeo.rotateX(-Math.PI / 2);
   const pool = new THREE.Mesh(poolGeo, poolMat);
-  pool.position.set(0, 0.03, -2.1);
+  pool.position.set(0, 0.028, headCenterZ - 0.25);
   group.add(pool);
 
-  disposables.push(poleGeo, armGeo, headGeo, lensGeo, poolGeo);
+  disposables.push(opticGeo, glassGeo, haloGeo, poolGeo);
 
-  const setLit = (on: boolean) => {
-    lampMat.emissiveIntensity = on ? 1.95 : 0;
-    lampMat.color.setHex(on ? 0xfbf0d4 : 0xb4bcc4);
-    poolMat.opacity = on ? 0.22 : 0;
+  const setLit = (on: boolean, power = 1.0, nightMix = 0.0, wetness = 0.0) => {
+    const p = on ? THREE.MathUtils.clamp(power, 0, 3.0) : 0;
+    const nm = THREE.MathUtils.clamp(nightMix, 0, 1);
+    const wet = THREE.MathUtils.clamp(wetness, 0, 1);
+    if (p <= 0.001) {
+      opticMat.emissiveIntensity = 0;
+      opticMat.color.setHex(0x262d36);
+      glassMat.opacity = 0.34;
+      haloMat.opacity = 0;
+      poolMat.opacity = 0;
+      return;
+    }
+    // Restrained amber-ivory LED optical core (never harsh white blowout even at masterBrightness=0)
+    opticMat.emissiveIntensity = Math.min(2.6, 0.92 * p * THREE.MathUtils.lerp(1.0, 0.62, nm));
+    opticMat.color.setHex(nm > 0.6 ? 0xe5cca0 : 0xfaf0d8);
+    glassMat.opacity = 0.22;
+    haloMat.opacity = THREE.MathUtils.clamp(0.12 * p * THREE.MathUtils.lerp(0.65, 1.15, nm), 0, 0.52);
+    poolMat.opacity = THREE.MathUtils.clamp(
+      (0.10 + wet * 0.07) * p * THREE.MathUtils.lerp(0.28, 1.05, nm),
+      0,
+      0.5,
+    );
   };
 
-  return { group, setLit, dispose: () => disposables.forEach((d) => d.dispose()) };
+  setLit(lit, lit ? 1.0 : 0.0, 0.0, 0.0);
+
+  return { group, headLocalOffset, setLit, dispose: () => disposables.forEach((d) => d.dispose()) };
 }
+
+export type PedestrianPose = 'walk' | 'stand' | 'phone' | 'look';
 
 export interface PedestrianRig {
   group: THREE.Group;
-  leftLeg: THREE.Mesh;
-  rightLeg: THREE.Mesh;
-  leftArm: THREE.Mesh;
-  rightArm: THREE.Mesh;
+  leftLeg: THREE.Object3D;
+  rightLeg: THREE.Object3D;
+  leftArm: THREE.Object3D;
+  rightArm: THREE.Object3D;
   setWalkPhase: (phase: number, walking: boolean) => void;
   setUmbrellaVisible: (visible: boolean) => void;
+  setWeatherSurface?: (wetness: number, snowAmount: number) => void;
+  setPose?: (pose: PedestrianPose, timeSec: number) => void;
   dispose: () => void;
 }
 
@@ -1447,7 +1830,228 @@ const SCARF_COLORS = [0x8b3a3e, 0x39506a, 0xb69c72, 0x505d56, 0xc3c7cc];
 const UMBRELLA_COLORS = [0xd6dfe7, 0x2f4054, 0x525962, 0x6e424c, 0xcad3db];
 const HAT_COLORS = [0x2a3138, 0x4f463d, 0x35453b, 0x6a3c3c, 0x8d8982];
 
-/** Photorealistic top-down multi-layer articulated pedestrian with woven fabric, hair/hat textures, bag straps & stitched umbrella */
+interface PedestrianSharedGeometries {
+  aoPlane: THREE.PlaneGeometry;
+  torso: THREE.LatheGeometry;
+  pelvis: THREE.SphereGeometry;
+  shoulderCap: THREE.SphereGeometry;
+  clavicleBridge: THREE.CapsuleGeometry;
+  lapelPanel: THREE.BoxGeometry;
+  neck: THREE.CylinderGeometry;
+  scarfCollar: THREE.TorusGeometry;
+  scarfTail: THREE.CapsuleGeometry;
+  head: THREE.SphereGeometry;
+  hairDome: THREE.SphereGeometry;
+  hairBack: THREE.SphereGeometry;
+  ear: THREE.SphereGeometry;
+  capDome: THREE.SphereGeometry;
+  capBrim: THREE.CylinderGeometry;
+  capButton: THREE.SphereGeometry;
+  beanieDome: THREE.SphereGeometry;
+  beanieCuff: THREE.TorusGeometry;
+  upperArm: THREE.CapsuleGeometry;
+  foreArm: THREE.CapsuleGeometry;
+  hand: THREE.SphereGeometry;
+  phone: THREE.BoxGeometry;
+  thigh: THREE.CapsuleGeometry;
+  shin: THREE.CapsuleGeometry;
+  shoeSole: THREE.CapsuleGeometry;
+  shoeUpper: THREE.SphereGeometry;
+  shoeTopCap: THREE.PlaneGeometry;
+  backpackBody: THREE.ExtrudeGeometry;
+  backpackPocket: THREE.ExtrudeGeometry;
+  backpackStrap: THREE.TubeGeometry;
+  toteBody: THREE.ExtrudeGeometry;
+  toteStrap: THREE.TubeGeometry;
+  umbrellaCanopy: THREE.SphereGeometry;
+  umbrellaShaft: THREE.CylinderGeometry;
+  umbrellaTip: THREE.ConeGeometry;
+  umbrellaRib: THREE.CylinderGeometry;
+  umbrellaHandle: THREE.TorusGeometry;
+}
+
+let cachedPedGeos: PedestrianSharedGeometries | null = null;
+
+function createRoundedBoxExtrude(
+  w: number,
+  h: number,
+  d: number,
+  r: number,
+  curveSegs: number,
+): THREE.ExtrudeGeometry {
+  const s = new THREE.Shape();
+  const hw = w * 0.5;
+  const hh = h * 0.5;
+  const rr = Math.min(r, hw * 0.8, hh * 0.8);
+  s.moveTo(-hw + rr, -hh);
+  s.lineTo(hw - rr, -hh);
+  s.quadraticCurveTo(hw, -hh, hw, -hh + rr);
+  s.lineTo(hw, hh - rr);
+  s.quadraticCurveTo(hw, hh, hw - rr, hh);
+  s.lineTo(-hw + rr, hh);
+  s.quadraticCurveTo(-hw, hh, -hw, hh - rr);
+  s.lineTo(-hw, -hh + rr);
+  s.quadraticCurveTo(-hw, -hh, -hw + rr, -hh);
+  const g = new THREE.ExtrudeGeometry(s, {
+    depth: d,
+    bevelEnabled: true,
+    bevelThickness: Math.min(0.025, d * 0.25),
+    bevelSize: Math.min(0.022, rr * 0.45),
+    bevelSegments: 3,
+    curveSegments: curveSegs,
+  });
+  g.center();
+  return g;
+}
+
+function getPedestrianSharedGeometries(): PedestrianSharedGeometries {
+  if (cachedPedGeos) return cachedPedGeos;
+
+  const aoPlane = new THREE.PlaneGeometry(1.06, 1.18);
+  aoPlane.rotateX(-Math.PI / 2);
+
+  // High-segment sculpted human torso/coat profile (waist -> chest -> clavicle/shoulder -> collar)
+  const torsoPts = [
+    new THREE.Vector2(0.01, 0.0),
+    new THREE.Vector2(0.185, 0.02),
+    new THREE.Vector2(0.195, 0.12),
+    new THREE.Vector2(0.172, 0.24),
+    new THREE.Vector2(0.158, 0.36),
+    new THREE.Vector2(0.176, 0.48),
+    new THREE.Vector2(0.194, 0.58),
+    new THREE.Vector2(0.186, 0.65),
+    new THREE.Vector2(0.152, 0.70),
+    new THREE.Vector2(0.095, 0.73),
+    new THREE.Vector2(0.062, 0.74),
+  ];
+  const torso = new THREE.LatheGeometry(torsoPts, 28);
+  torso.computeVertexNormals();
+
+  const pelvis = new THREE.SphereGeometry(0.165, 22, 14);
+  const shoulderCap = new THREE.SphereGeometry(0.078, 18, 14);
+  const clavicleBridge = new THREE.CapsuleGeometry(0.068, 0.29, 10, 18);
+  clavicleBridge.rotateZ(Math.PI / 2);
+  const lapelPanel = new THREE.BoxGeometry(0.085, 0.48, 0.028);
+
+  const neck = new THREE.CylinderGeometry(0.048, 0.060, 0.13, 16);
+  const scarfCollar = new THREE.TorusGeometry(0.082, 0.036, 14, 28);
+  scarfCollar.rotateX(Math.PI / 2);
+  const scarfTail = new THREE.CapsuleGeometry(0.026, 0.16, 6, 10);
+
+  // Smooth rounded cranium + hair volume + ears
+  const head = new THREE.SphereGeometry(0.116, 28, 20);
+  const hairDome = new THREE.SphereGeometry(0.123, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.58);
+  const hairBack = new THREE.SphereGeometry(0.114, 22, 16);
+  const ear = new THREE.SphereGeometry(0.021, 10, 8);
+
+  // 6-panel cap dome + curved visor brim + button
+  const capDome = new THREE.SphereGeometry(0.125, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.52);
+  const capBrim = new THREE.CylinderGeometry(0.105, 0.118, 0.016, 24, 1, false, -Math.PI * 0.44, Math.PI * 0.88);
+  const capButton = new THREE.SphereGeometry(0.016, 10, 8);
+
+  // Ribbed knit cuffed beanie
+  const beanieDome = new THREE.SphereGeometry(0.126, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.58);
+  const beanieCuff = new THREE.TorusGeometry(0.118, 0.022, 12, 28);
+  beanieCuff.rotateX(Math.PI / 2);
+
+  // Articulated 2-segment arms (upper arm + bent forearm + hand + smartphone)
+  const upperArm = new THREE.CapsuleGeometry(0.044, 0.21, 10, 16);
+  upperArm.translate(0, -0.135, 0);
+  const foreArm = new THREE.CapsuleGeometry(0.036, 0.20, 10, 16);
+  foreArm.translate(0, -0.125, 0);
+  const hand = new THREE.SphereGeometry(0.032, 12, 10);
+  const phone = new THREE.BoxGeometry(0.068, 0.128, 0.012);
+
+  // Articulated 2-segment legs (thigh + knee-bent shin + sculpted sneaker)
+  const thigh = new THREE.CapsuleGeometry(0.068, 0.29, 10, 16);
+  thigh.translate(0, -0.19, 0);
+  const shin = new THREE.CapsuleGeometry(0.052, 0.30, 10, 16);
+  shin.translate(0, -0.19, 0);
+  const shoeSole = new THREE.CapsuleGeometry(0.048, 0.16, 8, 14);
+  shoeSole.rotateX(Math.PI / 2);
+  const shoeUpper = new THREE.SphereGeometry(0.054, 18, 12);
+  const shoeTopCap = new THREE.PlaneGeometry(0.11, 0.24);
+  shoeTopCap.rotateX(-Math.PI / 2);
+
+  // Sculpted 3D backpack + front pocket + curved shoulder strap arches
+  const backpackBody = createRoundedBoxExtrude(0.30, 0.39, 0.145, 0.055, 6);
+  const backpackPocket = createRoundedBoxExtrude(0.24, 0.19, 0.05, 0.04, 5);
+  const bpStrapCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.16, -0.13),
+    new THREE.Vector3(0, 0.195, -0.02),
+    new THREE.Vector3(0, 0.14, 0.105),
+    new THREE.Vector3(0, -0.02, 0.132),
+    new THREE.Vector3(0, -0.16, 0.095),
+  ]);
+  const backpackStrap = new THREE.TubeGeometry(bpStrapCurve, 18, 0.022, 8, false);
+
+  // Sculpted tote bag + arched strap
+  const toteBody = createRoundedBoxExtrude(0.11, 0.32, 0.29, 0.035, 5);
+  const toteCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.14, -0.085),
+    new THREE.Vector3(0, 0.38, -0.04),
+    new THREE.Vector3(0, 0.42, 0.02),
+    new THREE.Vector3(0, 0.36, 0.07),
+    new THREE.Vector3(0, 0.14, 0.085),
+  ]);
+  const toteStrap = new THREE.TubeGeometry(toteCurve, 18, 0.011, 8, false);
+
+  // High-segment 36×16 rain umbrella dome + shaft + tip + ribs + J-handle
+  const umbrellaCanopy = new THREE.SphereGeometry(0.60, 36, 16, 0, Math.PI * 2, 0, Math.PI * 0.43);
+  const umbrellaShaft = new THREE.CylinderGeometry(0.012, 0.016, 0.80, 10);
+  const umbrellaTip = new THREE.ConeGeometry(0.018, 0.08, 10);
+  const umbrellaRib = new THREE.CylinderGeometry(0.004, 0.004, 0.58, 6);
+  umbrellaRib.translate(0, 0.29, 0);
+  const umbrellaHandle = new THREE.TorusGeometry(0.032, 0.011, 10, 18, Math.PI);
+
+  cachedPedGeos = {
+    aoPlane,
+    torso,
+    pelvis,
+    shoulderCap,
+    clavicleBridge,
+    lapelPanel,
+    neck,
+    scarfCollar,
+    scarfTail,
+    head,
+    hairDome,
+    hairBack,
+    ear,
+    capDome,
+    capBrim,
+    capButton,
+    beanieDome,
+    beanieCuff,
+    upperArm,
+    foreArm,
+    hand,
+    phone,
+    thigh,
+    shin,
+    shoeSole,
+    shoeUpper,
+    shoeTopCap,
+    backpackBody,
+    backpackPocket,
+    backpackStrap,
+    toteBody,
+    toteStrap,
+    umbrellaCanopy,
+    umbrellaShaft,
+    umbrellaTip,
+    umbrellaRib,
+    umbrellaHandle,
+  };
+  return cachedPedGeos;
+}
+
+/**
+ * High-segment volumetric 3D pedestrian using shared geometries for smooth 60fps rendering.
+ * Features sculpted shoulders/clavicle, coat thickness, neck/scarf, rounded head/hair/hat,
+ * articulated bent elbows & knees, 3D backpack/tote, smooth 36-segment umbrella, and
+ * full texture detail / external texture priority / weather wetness & snow tinting.
+ */
 export function createPedestrian(
   seed: number,
   glowTex?: THREE.Texture,
@@ -1455,200 +2059,474 @@ export function createPedestrian(
   propTex?: SharedPropTextures,
 ): PedestrianRig {
   const rng = mulberry32(seed);
+  const geo = getPedestrianSharedGeometries();
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
 
   const jacketCol = JACKET_COLORS[Math.floor(rng() * JACKET_COLORS.length)];
   const pantsCol = rng() > 0.45 ? 0x252a32 : 0x45403a;
   const scarfCol = SCARF_COLORS[Math.floor(rng() * SCARF_COLORS.length)];
-  const skinCol = 0xdfb999;
+  const skinCol = rng() > 0.3 ? 0xdfb999 : 0xd3a784;
   const hairCol = rng() > 0.25 ? 0x1d1916 : 0x4a3626;
-  const fabricKind: 'wool' | 'twill' | 'nylon' = rng() < 0.35 ? 'wool' : rng() < 0.72 ? 'twill' : 'nylon';
   const hatRoll = rng();
-  const hatType: 'none' | 'cap' | 'beanie' = hatRoll < 0.52 ? 'none' : hatRoll < 0.78 ? 'cap' : 'beanie';
+  const hatType: 'none' | 'cap' | 'beanie' = hatRoll < 0.54 ? 'none' : hatRoll < 0.8 ? 'cap' : 'beanie';
   const crownBaseCol = hatType === 'none' ? hairCol : HAT_COLORS[Math.floor(rng() * HAT_COLORS.length)];
+  const bagRoll = rng();
+  const hasBag: 'none' | 'backpack' | 'tote' = bagRoll < 0.24 ? 'none' : bagRoll < 0.66 ? 'backpack' : 'tote';
+  const toteSide: 1 | -1 = rng() > 0.5 ? 1 : -1;
+  const bagCol = rng() > 0.5 ? 0x24282e : 0x5c4534;
+  const heightScale = 0.92 + rng() * 0.16; // Natural human height diversity
 
-  const fabricTex = propTex?.fabricOverride
-    ? propTex.fabricOverride
-    : buildFabricTexture(jacketCol, fabricKind, seed + 19, 4);
-  const pantsTex = buildFabricTexture(pantsCol, 'twill', seed + 37, 4);
-  const crownTex = buildHairCapTexture(crownBaseCol, hatType, seed + 53, 4);
-  if (!propTex?.fabricOverride) disposables.push(fabricTex);
-  disposables.push(pantsTex, crownTex);
+  // Reuse high-detail procedural shoe card texture (alphaTest plane cap) + build seamless opaque fabrics for 3D meshes
+  const cards = buildPedestrianCardTextures({
+    jacketHex: jacketCol,
+    pantsHex: pantsCol,
+    scarfHex: scarfCol,
+    bagHex: bagCol,
+    hasBag,
+    toteSide,
+    skinHex: skinCol,
+    crownHex: crownBaseCol,
+    hatType,
+    seed: seed + 17,
+    anisotropy: 4,
+  });
+  disposables.push(cards);
 
-  const jacketMat = new THREE.MeshStandardMaterial({
-    color: propTex?.fabricOverride ? jacketCol : 0xffffff,
-    map: fabricTex,
-    roughness: fabricKind === 'nylon' ? 0.58 : 0.88,
+  const makeSeamlessFabric = (hex: number, mode: 'twill' | 'knit' | 'hair', seedOff: number) => {
+    const cv = document.createElement('canvas');
+    cv.width = 128;
+    cv.height = 128;
+    const ctx = cv.getContext('2d')!;
+    const col = new THREE.Color(hex);
+    ctx.fillStyle = `#${col.getHexString()}`;
+    ctx.fillRect(0, 0, 128, 128);
+    const fr = mulberry32(seed + seedOff);
+    if (mode === 'twill') {
+      ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+      ctx.lineWidth = 1;
+      for (let i = -128; i < 256; i += 6) {
+        ctx.beginPath();
+        ctx.moveTo(i, 0);
+        ctx.lineTo(i + 64, 128);
+        ctx.stroke();
+      }
+      for (let i = 0; i < 900; i++) {
+        ctx.fillStyle = fr() > 0.5 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.065)';
+        ctx.fillRect(fr() * 128, fr() * 128, 2, 1.5);
+      }
+    } else if (mode === 'knit') {
+      for (let x = 0; x < 128; x += 6) {
+        ctx.fillStyle = x % 12 === 0 ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.14)';
+        ctx.fillRect(x, 0, 2, 128);
+      }
+    } else {
+      for (let i = 0; i < 260; i++) {
+        const y = fr() * 128;
+        ctx.strokeStyle = fr() > 0.45 ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.2)';
+        ctx.lineWidth = 1 + fr() * 1.4;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.bezierCurveTo(42, y + (fr() - 0.5) * 6, 86, y + (fr() - 0.5) * 6, 128, y);
+        ctx.stroke();
+      }
+    }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(mode === 'twill' ? 3 : 2, mode === 'twill' ? 2 : 1);
+    tex.anisotropy = 4;
+    disposables.push(tex);
+    return tex;
+  };
+
+  const jacketFabricTex = propTex?.fabricOverride || makeSeamlessFabric(jacketCol, 'twill', 31);
+  const scarfKnitTex = makeSeamlessFabric(scarfCol, 'knit', 53);
+  const crownTex =
+    propTex?.headOverride ||
+    makeSeamlessFabric(crownBaseCol, hatType === 'beanie' ? 'knit' : hatType === 'cap' ? 'twill' : 'hair', 79);
+
+  const jacketBaseColor = new THREE.Color(jacketCol);
+  const pantsBaseColor = new THREE.Color(pantsCol);
+  const scarfBaseColor = new THREE.Color(scarfCol);
+  const crownBaseColor = new THREE.Color(crownBaseCol);
+  const bagBaseColor = new THREE.Color(bagCol);
+
+  const coatMat = new THREE.MeshStandardMaterial({
+    color: propTex?.fabricOverride ? jacketBaseColor.clone() : new THREE.Color(0xffffff),
+    map: jacketFabricTex,
+    roughness: 0.82,
+    metalness: 0.03,
+    envMapIntensity: 0.42,
+  });
+  const sleeveMat = new THREE.MeshStandardMaterial({
+    color: propTex?.fabricOverride ? jacketBaseColor.clone().multiplyScalar(0.92) : new THREE.Color(0xf2f2f2),
+    map: jacketFabricTex,
+    roughness: 0.84,
     metalness: 0.02,
-    envMapIntensity: fabricKind === 'nylon' ? 0.5 : 0.32,
+    envMapIntensity: 0.36,
+  });
+  const lapelMat = new THREE.MeshStandardMaterial({
+    color: jacketBaseColor.clone().multiplyScalar(0.76),
+    roughness: 0.84,
+    metalness: 0.02,
   });
   const pantsMat = new THREE.MeshStandardMaterial({
-    map: pantsTex,
-    roughness: 0.92,
-    metalness: 0.01,
-    envMapIntensity: 0.28,
-  });
-  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x1d1f23, roughness: 0.62, metalness: 0.08, envMapIntensity: 0.45 });
-  const soleMat = new THREE.MeshStandardMaterial({ color: 0x484b4e, roughness: 0.9 });
-  const scarfMat = new THREE.MeshStandardMaterial({ color: scarfCol, roughness: 0.9, metalness: 0.0, envMapIntensity: 0.3 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: skinCol, roughness: 0.76, envMapIntensity: 0.3 });
-  const crownMat = new THREE.MeshStandardMaterial({
-    map: crownTex,
-    roughness: hatType === 'none' ? 0.68 : 0.88,
+    color: pantsBaseColor.clone(),
+    roughness: 0.88,
     metalness: 0.02,
-    envMapIntensity: hatType === 'none' ? 0.55 : 0.3,
+    envMapIntensity: 0.32,
   });
-  disposables.push(jacketMat, pantsMat, shoeMat, soleMat, scarfMat, skinMat, crownMat);
+  const skinMat = new THREE.MeshStandardMaterial({
+    color: skinCol,
+    roughness: 0.62,
+    metalness: 0.01,
+    envMapIntensity: 0.42,
+  });
+  const scarfMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(0xffffff),
+    map: scarfKnitTex,
+    roughness: 0.94,
+    metalness: 0.01,
+    envMapIntensity: 0.25,
+  });
+  const crownMat = new THREE.MeshStandardMaterial({
+    color: propTex?.headOverride ? crownBaseColor.clone() : new THREE.Color(0xffffff),
+    map: crownTex,
+    roughness: hatType === 'none' ? 0.56 : 0.88,
+    metalness: 0.03,
+    envMapIntensity: hatType === 'none' ? 0.55 : 0.32,
+  });
+  const hairBackMat = new THREE.MeshStandardMaterial({
+    color: hatType === 'none' ? hairCol : crownBaseCol,
+    roughness: hatType === 'none' ? 0.62 : 0.88,
+    metalness: 0.02,
+  });
+  const bagMat = new THREE.MeshStandardMaterial({
+    color: bagBaseColor.clone(),
+    roughness: 0.78,
+    metalness: 0.05,
+    envMapIntensity: 0.38,
+  });
+  const bagAccentMat = new THREE.MeshStandardMaterial({
+    color: bagBaseColor.clone().multiplyScalar(0.68),
+    roughness: 0.72,
+    metalness: 0.08,
+  });
+  const soleMat = new THREE.MeshStandardMaterial({
+    color: seed % 2 === 0 ? 0xd8dde2 : 0x383c42,
+    roughness: 0.78,
+    metalness: 0.02,
+  });
+  const shoeUpperMat = new THREE.MeshStandardMaterial({
+    color: 0x1a1d22,
+    roughness: 0.58,
+    metalness: 0.06,
+  });
+  const shoeCapMap = propTex?.shoeOverride || cards.shoeTex;
+  const shoeCapMat = new THREE.MeshStandardMaterial({
+    map: shoeCapMap,
+    alphaTest: 0.36,
+    roughness: 0.62,
+    metalness: 0.04,
+  });
+  const phoneMat = new THREE.MeshStandardMaterial({
+    color: 0x161a20,
+    emissive: 0x7cb8ff,
+    emissiveIntensity: 0.65,
+    roughness: 0.2,
+    metalness: 0.8,
+  });
+  disposables.push(
+    coatMat,
+    sleeveMat,
+    lapelMat,
+    pantsMat,
+    skinMat,
+    scarfMat,
+    crownMat,
+    hairBackMat,
+    bagMat,
+    bagAccentMat,
+    soleMat,
+    shoeUpperMat,
+    shoeCapMat,
+    phoneMat,
+  );
 
-  // Soft dual-layer ground contact AO shadow directly under feet
+  // Soft elliptical ground contact AO shadow directly under feet
   if (glowTex) {
-    const aoGeo = new THREE.PlaneGeometry(1.06, 1.06);
-    aoGeo.rotateX(-Math.PI / 2);
     const aoMat = new THREE.MeshBasicMaterial({
       map: glowTex,
       color: 0x05070a,
       transparent: true,
-      opacity: 0.44,
+      opacity: 0.48,
       depthWrite: false,
     });
-    const ao = new THREE.Mesh(aoGeo, aoMat);
-    ao.position.y = 0.01;
+    const ao = new THREE.Mesh(geo.aoPlane, aoMat);
+    ao.position.y = 0.012;
     group.add(ao);
-    disposables.push(aoGeo, aoMat);
+    disposables.push(aoMat);
   }
 
-  // Sculpted legs & shoes with sole rim pivoted near hip height (0.78m)
-  const legGeo = new THREE.CylinderGeometry(0.068, 0.056, 0.72, 10);
-  legGeo.translate(0, -0.36, 0);
-  const shoeGeo = new THREE.BoxGeometry(0.11, 0.065, 0.21);
-  shoeGeo.translate(0, -0.73, 0.045);
-  const soleGeo = new THREE.BoxGeometry(0.116, 0.02, 0.22);
-  soleGeo.translate(0, -0.762, 0.045);
+  // Body root scaled gently by individual height
+  const bodyRoot = new THREE.Group();
+  bodyRoot.scale.set(1, heightScale, 1);
+  group.add(bodyRoot);
 
-  const leftLeg = new THREE.Mesh(legGeo, pantsMat);
-  leftLeg.position.set(-0.095, 0.78, 0);
-  leftLeg.castShadow = true;
-  leftLeg.add(new THREE.Mesh(shoeGeo, shoeMat), new THREE.Mesh(soleGeo, soleMat));
-  group.add(leftLeg);
+  // Upper body assembly (tilts/sways subtly during stride or standing poses)
+  const upperPivot = new THREE.Group();
+  upperPivot.position.y = 0.82;
+  bodyRoot.add(upperPivot);
 
-  const rightLeg = new THREE.Mesh(legGeo, pantsMat);
-  rightLeg.position.set(0.095, 0.78, 0);
-  rightLeg.castShadow = true;
-  rightLeg.add(new THREE.Mesh(shoeGeo, shoeMat), new THREE.Mesh(soleGeo, soleMat));
-  group.add(rightLeg);
+  // Sculpted coat/jacket torso (broad across X, natural chest depth across Z)
+  const torso = new THREE.Mesh(geo.torso, coatMat);
+  torso.position.y = -0.10;
+  torso.scale.set(1.16, 1.0, 0.72);
+  torso.castShadow = true;
+  torso.receiveShadow = true;
+  upperPivot.add(torso);
 
-  // Tailored flared coat torso with wider rounded shoulders for crisp 90° top-down silhouette
-  const coatGeo = new THREE.CylinderGeometry(0.195, 0.242, 0.6, 14);
-  const coat = new THREE.Mesh(coatGeo, jacketMat);
-  coat.scale.set(1.18, 1, 0.69);
-  coat.position.y = 1.02;
-  coat.castShadow = true;
-  coat.receiveShadow = true;
-  group.add(coat);
+  // Hip/pelvis rounding tying coat hem smoothly into legs
+  const pelvis = new THREE.Mesh(geo.pelvis, pantsMat);
+  pelvis.position.set(0, -0.05, 0);
+  pelvis.scale.set(1.1, 0.62, 0.78);
+  pelvis.castShadow = true;
+  upperPivot.add(pelvis);
 
-  // Sculpted broad coat shoulder yoke
-  const shoulderGeo = new THREE.SphereGeometry(0.246, 16, 12);
-  const shoulders = new THREE.Mesh(shoulderGeo, jacketMat);
-  shoulders.scale.set(1.2, 0.45, 0.74);
-  shoulders.position.y = 1.28;
-  shoulders.castShadow = true;
-  shoulders.receiveShadow = true;
-  group.add(shoulders);
+  // Clavicle / shoulder ridge bridge for authentic top-down human shoulder silhouette
+  const clavicle = new THREE.Mesh(geo.clavicleBridge, sleeveMat);
+  clavicle.position.set(0, 0.56, 0.005);
+  clavicle.scale.set(1.0, 0.88, 1.15);
+  clavicle.castShadow = true;
+  clavicle.receiveShadow = true;
+  upperPivot.add(clavicle);
 
-  // Layered scarf/muffler collar + short draped end visible from above
-  const collarGeo = new THREE.TorusGeometry(0.12, 0.046, 9, 16);
-  collarGeo.rotateX(Math.PI / 2);
-  const collar = new THREE.Mesh(collarGeo, scarfMat);
-  collar.position.set(0, 1.355, 0.012);
-  group.add(collar);
+  // Subtle folded coat lapel front contour (+Z is forward walking direction)
+  const lapel = new THREE.Mesh(geo.lapelPanel, lapelMat);
+  lapel.position.set(0, 0.30, 0.125);
+  lapel.rotation.x = -0.06;
+  upperPivot.add(lapel);
 
-  const scarfTailGeo = new THREE.BoxGeometry(0.075, 0.028, 0.16);
-  const scarfTail = new THREE.Mesh(scarfTailGeo, scarfMat);
-  scarfTail.position.set(0.06, 1.355, 0.12);
-  scarfTail.rotation.y = 0.28;
-  group.add(scarfTail);
+  // Neck & draped ribbed scarf collar + tail
+  const neck = new THREE.Mesh(geo.neck, skinMat);
+  neck.position.set(0, 0.66, 0.01);
+  neck.castShadow = true;
+  upperPivot.add(neck);
 
-  // Tapered sleeves with cuffs pivoted near shoulders
-  const armGeo = new THREE.CylinderGeometry(0.058, 0.049, 0.52, 9);
-  armGeo.translate(0, -0.26, 0);
-  const handGeo = new THREE.SphereGeometry(0.042, 8, 6);
-  handGeo.translate(0, -0.53, 0);
+  const scarf = new THREE.Mesh(geo.scarfCollar, scarfMat);
+  scarf.position.set(0, 0.63, 0.008);
+  scarf.scale.set(1.08, 1.0, 0.96);
+  scarf.castShadow = true;
+  scarf.receiveShadow = true;
+  upperPivot.add(scarf);
 
-  const leftArm = new THREE.Mesh(armGeo, jacketMat);
-  leftArm.position.set(-0.275, 1.27, 0);
-  leftArm.castShadow = true;
-  leftArm.add(new THREE.Mesh(handGeo, skinMat));
-  group.add(leftArm);
+  const scarfTail = new THREE.Mesh(geo.scarfTail, scarfMat);
+  scarfTail.position.set(0.05, 0.52, 0.125);
+  scarfTail.rotation.x = -0.22;
+  scarfTail.rotation.z = -0.14;
+  scarfTail.castShadow = true;
+  upperPivot.add(scarfTail);
 
-  const rightArm = new THREE.Mesh(armGeo, jacketMat);
-  rightArm.position.set(0.275, 1.27, 0);
-  rightArm.castShadow = true;
-  rightArm.add(new THREE.Mesh(handGeo, skinMat));
-  group.add(rightArm);
+  // Head pivot with rounded cranium, ears, hair volume OR 6-panel cap OR cuffed beanie
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.79, 0.015);
+  upperPivot.add(headPivot);
 
-  // Head with top-down textured hair crown / baseball cap / knit beanie
-  const headGeo = new THREE.SphereGeometry(0.136, 16, 12);
-  const head = new THREE.Mesh(headGeo, skinMat);
-  head.position.y = 1.495;
-  head.castShadow = true;
-  group.add(head);
+  const headMesh = new THREE.Mesh(geo.head, skinMat);
+  headMesh.scale.set(0.94, 1.08, 1.02);
+  headMesh.castShadow = true;
+  headMesh.receiveShadow = true;
+  headPivot.add(headMesh);
 
-  const crownGeo = new THREE.SphereGeometry(0.146, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.62);
-  const crown = new THREE.Mesh(crownGeo, crownMat);
-  crown.position.set(0, 1.508, -0.01);
-  crown.castShadow = true;
-  group.add(crown);
+  for (const es of [-1, 1]) {
+    const earMesh = new THREE.Mesh(geo.ear, skinMat);
+    earMesh.position.set(es * 0.106, -0.005, -0.008);
+    earMesh.scale.set(0.65, 1.05, 0.85);
+    headPivot.add(earMesh);
+  }
 
-  // Curved visor brim when wearing a baseball cap (distinct silhouette from top-down!)
-  if (hatType === 'cap') {
-    const brimGeo = new THREE.CylinderGeometry(0.145, 0.155, 0.018, 12, 1, false, -Math.PI * 0.42, Math.PI * 0.84);
-    const brim = new THREE.Mesh(brimGeo, crownMat);
-    brim.position.set(0, 1.518, 0.085);
-    brim.rotation.x = 0.12;
+  if (hatType === 'none') {
+    const hairTop = new THREE.Mesh(geo.hairDome, crownMat);
+    hairTop.position.set(0, 0.008, -0.006);
+    hairTop.scale.set(0.96, 1.06, 1.04);
+    hairTop.castShadow = true;
+    hairTop.receiveShadow = true;
+    headPivot.add(hairTop);
+
+    const hairRear = new THREE.Mesh(geo.hairBack, hairBackMat);
+    hairRear.position.set(0, -0.014, -0.036);
+    hairRear.scale.set(0.94, 0.92, 0.86);
+    hairRear.castShadow = true;
+    headPivot.add(hairRear);
+  } else if (hatType === 'cap') {
+    const hairRear = new THREE.Mesh(geo.hairBack, hairBackMat);
+    hairRear.position.set(0, -0.025, -0.026);
+    hairRear.scale.set(0.92, 0.72, 0.84);
+    headPivot.add(hairRear);
+
+    const cap = new THREE.Mesh(geo.capDome, crownMat);
+    cap.position.set(0, 0.018, 0);
+    cap.scale.set(0.98, 1.02, 1.04);
+    cap.castShadow = true;
+    cap.receiveShadow = true;
+    headPivot.add(cap);
+
+    const brim = new THREE.Mesh(geo.capBrim, hairBackMat);
+    brim.position.set(0, 0.028, 0.072);
+    brim.rotation.x = 0.16;
+    brim.scale.set(0.95, 1.0, 1.08);
     brim.castShadow = true;
-    group.add(brim);
-    disposables.push(brimGeo);
+    headPivot.add(brim);
+
+    const btn = new THREE.Mesh(geo.capButton, hairBackMat);
+    btn.position.set(0, 0.142, 0);
+    headPivot.add(btn);
+  } else {
+    const beanie = new THREE.Mesh(geo.beanieDome, crownMat);
+    beanie.position.set(0, 0.018, -0.004);
+    beanie.scale.set(0.98, 1.12, 1.04);
+    beanie.castShadow = true;
+    beanie.receiveShadow = true;
+    headPivot.add(beanie);
+
+    const cuff = new THREE.Mesh(geo.beanieCuff, hairBackMat);
+    cuff.position.set(0, 0.022, 0);
+    cuff.scale.set(0.98, 1.0, 1.04);
+    cuff.castShadow = true;
+    headPivot.add(cuff);
   }
 
-  // Backpack or shoulder tote bag with visible top straps
-  const bagRoll = rng();
-  if (bagRoll > 0.25) {
-    const bagCol = rng() > 0.5 ? 0x22262b : 0x564334;
-    const bagMat = new THREE.MeshStandardMaterial({ color: bagCol, roughness: 0.78, metalness: 0.05, envMapIntensity: 0.4 });
-    if (bagRoll > 0.52) {
-      // Daypack with twin shoulder straps wrapping over jacket shoulders
-      const bagGeo = new THREE.BoxGeometry(0.27, 0.36, 0.15);
-      const bag = new THREE.Mesh(bagGeo, bagMat);
-      bag.position.set(0, 1.11, -0.185);
-      bag.castShadow = true;
-      group.add(bag);
+  // Sculpted 3D backpack or tote bag
+  if (hasBag === 'backpack') {
+    const packGroup = new THREE.Group();
+    packGroup.position.set(0, 0.34, -0.175);
+    packGroup.rotation.x = 0.08;
+    const body = new THREE.Mesh(geo.backpackBody, bagMat);
+    body.castShadow = true;
+    body.receiveShadow = true;
+    packGroup.add(body);
+    const pocket = new THREE.Mesh(geo.backpackPocket, bagAccentMat);
+    pocket.position.set(0, -0.07, -0.075);
+    pocket.castShadow = true;
+    packGroup.add(pocket);
+    upperPivot.add(packGroup);
 
-      const strapGeo = new THREE.BoxGeometry(0.042, 0.035, 0.26);
-      for (const sx of [-0.11, 0.11]) {
-        const strap = new THREE.Mesh(strapGeo, bagMat);
-        strap.position.set(sx, 1.355, -0.05);
-        group.add(strap);
-      }
-      disposables.push(bagGeo, strapGeo);
-    } else {
-      // Side crossbody/tote bag clearly readable from overhead
-      const toteGeo = new THREE.BoxGeometry(0.13, 0.3, 0.32);
-      const side = rng() > 0.5 ? 1 : -1;
-      const tote = new THREE.Mesh(toteGeo, bagMat);
-      tote.position.set(side * 0.26, 0.94, 0.04);
-      tote.castShadow = true;
-      group.add(tote);
-      disposables.push(toteGeo);
+    for (const sx of [-0.095, 0.095]) {
+      const strap = new THREE.Mesh(geo.backpackStrap, bagAccentMat);
+      strap.position.set(sx, 0.42, 0.005);
+      strap.castShadow = true;
+      upperPivot.add(strap);
     }
-    disposables.push(bagMat);
+  } else if (hasBag === 'tote') {
+    const toteGroup = new THREE.Group();
+    toteGroup.position.set(toteSide * 0.255, 0.14, 0.02);
+    toteGroup.rotation.z = toteSide * -0.12;
+    const tote = new THREE.Mesh(geo.toteBody, bagMat);
+    tote.castShadow = true;
+    tote.receiveShadow = true;
+    toteGroup.add(tote);
+    const strap = new THREE.Mesh(geo.toteStrap, bagAccentMat);
+    strap.position.set(toteSide * -0.03, 0.02, 0);
+    strap.castShadow = true;
+    toteGroup.add(strap);
+    upperPivot.add(toteGroup);
   }
 
-  // Ribbed 8-gore rain umbrella with stitched texture & wet droplet beads
+  // Articulated 2-segment arms with rounded shoulder caps, bent elbows, hands & phone prop
+  const buildArm = (side: -1 | 1) => {
+    const armPivot = new THREE.Group();
+    armPivot.position.set(side * 0.228, 0.56, 0);
+    armPivot.rotation.z = side * 0.10;
+    const shCap = new THREE.Mesh(geo.shoulderCap, sleeveMat);
+    shCap.scale.set(1.06, 0.94, 1.0);
+    shCap.castShadow = true;
+    armPivot.add(shCap);
+
+    const upper = new THREE.Mesh(geo.upperArm, sleeveMat);
+    upper.castShadow = true;
+    upper.receiveShadow = true;
+    armPivot.add(upper);
+
+    const elbowPivot = new THREE.Group();
+    elbowPivot.position.set(0, -0.275, 0);
+    elbowPivot.rotation.x = -0.32; // Natural forward elbow bend
+    armPivot.add(elbowPivot);
+
+    const fore = new THREE.Mesh(geo.foreArm, sleeveMat);
+    fore.castShadow = true;
+    fore.receiveShadow = true;
+    elbowPivot.add(fore);
+
+    const handMesh = new THREE.Mesh(geo.hand, skinMat);
+    handMesh.position.set(0, -0.25, 0);
+    handMesh.castShadow = true;
+    elbowPivot.add(handMesh);
+
+    upperPivot.add(armPivot);
+    return { armPivot, elbowPivot, handMesh };
+  };
+
+  const leftArmRig = buildArm(-1);
+  const rightArmRig = buildArm(1);
+
+  // Subtle handheld smartphone (shown during 'phone' standing pose)
+  const phoneMesh = new THREE.Mesh(geo.phone, phoneMat);
+  phoneMesh.position.set(-0.02, -0.26, 0.04);
+  phoneMesh.rotation.x = -0.95;
+  phoneMesh.visible = false;
+  rightArmRig.elbowPivot.add(phoneMesh);
+
+  // Articulated 2-segment legs with hip/knee bends & sculpted 3D sneakers
+  const buildLeg = (side: -1 | 1) => {
+    const legPivot = new THREE.Group();
+    legPivot.position.set(side * 0.095, 0.78, 0);
+    const thighMesh = new THREE.Mesh(geo.thigh, pantsMat);
+    thighMesh.castShadow = true;
+    thighMesh.receiveShadow = true;
+    legPivot.add(thighMesh);
+
+    const kneePivot = new THREE.Group();
+    kneePivot.position.set(0, -0.37, 0);
+    legPivot.add(kneePivot);
+
+    const shinMesh = new THREE.Mesh(geo.shin, pantsMat);
+    shinMesh.castShadow = true;
+    shinMesh.receiveShadow = true;
+    kneePivot.add(shinMesh);
+
+    const footGroup = new THREE.Group();
+    footGroup.position.set(0, -0.365, 0.045);
+    const sole = new THREE.Mesh(geo.shoeSole, soleMat);
+    sole.scale.set(1.0, 0.42, 1.0);
+    sole.castShadow = true;
+    footGroup.add(sole);
+
+    const upper = new THREE.Mesh(geo.shoeUpper, shoeUpperMat);
+    upper.position.set(0, 0.028, 0.008);
+    upper.scale.set(0.95, 0.62, 1.95);
+    upper.castShadow = true;
+    footGroup.add(upper);
+
+    // Crisp overhead stitched sneaker/lace card cap for razor-sharp 90° top-down view
+    const topCap = new THREE.Mesh(geo.shoeTopCap, shoeCapMat);
+    topCap.position.set(0, 0.068, 0.005);
+    footGroup.add(topCap);
+
+    kneePivot.add(footGroup);
+    bodyRoot.add(legPivot);
+    return { legPivot, kneePivot };
+  };
+
+  const leftLegRig = buildLeg(-1);
+  const rightLegRig = buildLeg(1);
+
+  // High-segment 36×16 ribbed 8-gore rain umbrella with ferrule tip & J-handle
   const umbrellaGroup = new THREE.Group();
-  umbrellaGroup.position.set(0.05, 1.9, 0.03);
-  umbrellaGroup.rotation.z = -0.08;
-  umbrellaGroup.rotation.x = 0.07;
+  umbrellaGroup.position.set(0.08, 1.92, 0.05);
+  umbrellaGroup.rotation.z = -0.07;
+  umbrellaGroup.rotation.x = 0.06;
   umbrellaGroup.visible = startWithUmbrella;
 
   const umbCol = UMBRELLA_COLORS[Math.floor(rng() * UMBRELLA_COLORS.length)];
@@ -1658,80 +2536,149 @@ export function createPedestrian(
     : buildUmbrellaCanopyTexture(umbCol, isVinyl, 4);
   if (!propTex?.umbrellaOverride) disposables.push(umbTex);
 
-  const canopyGeo = new THREE.SphereGeometry(0.58, 16, 8, 0, Math.PI * 2, 0, Math.PI * 0.42);
   const canopyMat = new THREE.MeshStandardMaterial({
     color: propTex?.umbrellaOverride ? umbCol : 0xffffff,
     map: umbTex,
-    roughness: isVinyl ? 0.28 : 0.6,
+    roughness: isVinyl ? 0.24 : 0.56,
     metalness: 0.04,
     transparent: isVinyl,
     opacity: isVinyl ? 0.82 : 1.0,
-    envMapIntensity: isVinyl ? 0.85 : 0.5,
+    envMapIntensity: isVinyl ? 0.88 : 0.52,
     side: THREE.DoubleSide,
   });
-  const canopy = new THREE.Mesh(canopyGeo, canopyMat);
-  canopy.scale.set(1, 0.55, 1);
-  canopy.position.y = -0.16;
+  const canopy = new THREE.Mesh(geo.umbrellaCanopy, canopyMat);
+  canopy.scale.set(1, 0.56, 1);
+  canopy.position.y = -0.17;
   canopy.castShadow = true;
   canopy.receiveShadow = true;
   umbrellaGroup.add(canopy);
 
-  const ferruleGeo = new THREE.CylinderGeometry(0.015, 0.022, 0.68, 6);
-  const ferruleMat = new THREE.MeshStandardMaterial({ color: 0x454d56, roughness: 0.42, metalness: 0.7 });
-  const shaft = new THREE.Mesh(ferruleGeo, ferruleMat);
-  shaft.position.y = -0.22;
+  const ferruleMat = new THREE.MeshStandardMaterial({ color: 0x454d56, roughness: 0.38, metalness: 0.76 });
+  const shaft = new THREE.Mesh(geo.umbrellaShaft, ferruleMat);
+  shaft.position.y = -0.24;
   umbrellaGroup.add(shaft);
 
-  const ribGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.56, 4);
-  ribGeo.translate(0, 0.28, 0);
+  const tip = new THREE.Mesh(geo.umbrellaTip, ferruleMat);
+  tip.position.y = 0.19;
+  umbrellaGroup.add(tip);
+
+  const handle = new THREE.Mesh(geo.umbrellaHandle, bagAccentMat);
+  handle.position.set(0.032, -0.64, 0);
+  handle.rotation.z = Math.PI;
+  umbrellaGroup.add(handle);
+
   for (let r = 0; r < 8; r++) {
-    const rib = new THREE.Mesh(ribGeo, ferruleMat);
-    rib.position.y = 0.08;
+    const rib = new THREE.Mesh(geo.umbrellaRib, ferruleMat);
+    rib.position.y = 0.09;
     rib.rotation.z = Math.PI * 0.37;
     rib.rotation.y = (r / 8) * Math.PI * 2;
     umbrellaGroup.add(rib);
   }
-  group.add(umbrellaGroup);
+  bodyRoot.add(umbrellaGroup);
+  disposables.push(canopyMat, ferruleMat);
 
-  disposables.push(
-    legGeo,
-    shoeGeo,
-    soleGeo,
-    coatGeo,
-    shoulderGeo,
-    collarGeo,
-    scarfTailGeo,
-    armGeo,
-    handGeo,
-    headGeo,
-    crownGeo,
-    canopyGeo,
-    canopyMat,
-    ferruleGeo,
-    ferruleMat,
-    ribGeo,
-  );
+  let activePose: PedestrianPose = 'walk';
+  let poseClock = 0;
+
+  const setPose = (pose: PedestrianPose, timeSec: number) => {
+    activePose = pose;
+    poseClock = timeSec;
+    phoneMesh.visible = pose === 'phone';
+  };
 
   const setWalkPhase = (phase: number, walking: boolean) => {
-    const amp = walking ? 0.52 : 0.0;
-    leftLeg.rotation.x = Math.sin(phase) * amp;
-    rightLeg.rotation.x = -Math.sin(phase) * amp;
-    leftArm.rotation.x = -Math.sin(phase) * amp * 0.72;
-    rightArm.rotation.x = umbrellaGroup.visible ? -0.35 : Math.sin(phase) * amp * 0.72;
+    const s = walking ? Math.sin(phase) : 0;
+    const c = walking ? Math.cos(phase) : 0;
+    const sway = walking ? Math.sin(phase * 0.5) : 0;
+    const bob = walking ? Math.abs(s) * 0.026 : 0;
+
+    // Articulated leg stride with natural knee flexion on backswing
+    leftLegRig.legPivot.rotation.x = s * 0.44;
+    leftLegRig.kneePivot.rotation.x = walking ? Math.max(0, -c) * 0.52 + 0.06 : 0.03;
+    rightLegRig.legPivot.rotation.x = -s * 0.44;
+    rightLegRig.kneePivot.rotation.x = walking ? Math.max(0, c) * 0.52 + 0.06 : 0.03;
+
+    // Upper body subtle bob & counter-rotation
+    upperPivot.position.y = 0.82 + bob;
+    upperPivot.rotation.y = sway * 0.055;
+    upperPivot.rotation.x = walking ? 0.045 : 0.0;
+
+    // Left arm swing
+    leftArmRig.armPivot.rotation.x = -s * 0.36;
+    leftArmRig.elbowPivot.rotation.x = walking ? -0.32 - Math.max(0, -s) * 0.24 : -0.22;
+
+    // Right arm adapts smoothly for umbrella, phone check, looking around, or natural swing
+    if (umbrellaGroup.visible) {
+      rightArmRig.armPivot.rotation.x = -0.68;
+      rightArmRig.elbowPivot.rotation.x = -0.92;
+      headPivot.rotation.x = activePose === 'phone' ? 0.32 : 0;
+      headPivot.rotation.y = activePose === 'look' ? Math.sin(poseClock * 0.85) * 0.42 : -sway * 0.04;
+    } else if (!walking && activePose === 'phone') {
+      rightArmRig.armPivot.rotation.x = -0.58;
+      rightArmRig.elbowPivot.rotation.x = -1.08;
+      leftArmRig.armPivot.rotation.x = -0.28;
+      leftArmRig.elbowPivot.rotation.x = -0.58;
+      headPivot.rotation.x = 0.36 + Math.sin(poseClock * 1.4) * 0.03;
+      headPivot.rotation.y = Math.sin(poseClock * 0.7) * 0.08;
+    } else if (!walking && activePose === 'look') {
+      rightArmRig.armPivot.rotation.x = -0.06;
+      rightArmRig.elbowPivot.rotation.x = -0.28;
+      headPivot.rotation.x = -0.04;
+      headPivot.rotation.y = Math.sin(poseClock * 0.92) * 0.48;
+    } else {
+      rightArmRig.armPivot.rotation.x = s * 0.36;
+      rightArmRig.elbowPivot.rotation.x = walking ? -0.32 - Math.max(0, s) * 0.24 : -0.22;
+      headPivot.rotation.x = walking ? -0.02 : 0.0;
+      headPivot.rotation.y = -sway * 0.04;
+    }
   };
 
   const setUmbrellaVisible = (visible: boolean) => {
     umbrellaGroup.visible = visible;
   };
 
+  const setWeatherSurface = (wetness: number, snowAmount: number) => {
+    const w = THREE.MathUtils.clamp(wetness, 0, 1);
+    const sn = THREE.MathUtils.clamp(snowAmount, 0, 1);
+    const wetDark = THREE.MathUtils.lerp(1.0, 0.74, w);
+    const snowCol = new THREE.Color(0xdce5ee);
+
+    coatMat.color
+      .copy(propTex?.fabricOverride ? jacketBaseColor : new THREE.Color(0xffffff))
+      .multiplyScalar(wetDark);
+    if (sn > 0.05) coatMat.color.lerp(snowCol, sn * 0.28);
+    coatMat.roughness = THREE.MathUtils.lerp(0.82, 0.42, w * 0.78);
+
+    sleeveMat.color
+      .copy(propTex?.fabricOverride ? jacketBaseColor.clone().multiplyScalar(0.92) : new THREE.Color(0xf2f2f2))
+      .multiplyScalar(wetDark);
+    if (sn > 0.05) sleeveMat.color.lerp(snowCol, sn * 0.22);
+    sleeveMat.roughness = THREE.MathUtils.lerp(0.84, 0.46, w * 0.75);
+
+    scarfMat.color.setHex(0xffffff).multiplyScalar(wetDark);
+    if (sn > 0.05) scarfMat.color.lerp(snowCol, sn * 0.18);
+
+    crownMat.color
+      .copy(propTex?.headOverride ? crownBaseColor : new THREE.Color(0xffffff))
+      .multiplyScalar(THREE.MathUtils.lerp(1.0, 0.80, w));
+    if (sn > 0.05) crownMat.color.lerp(snowCol, sn * 0.36);
+    crownMat.roughness = THREE.MathUtils.lerp(hatType === 'none' ? 0.56 : 0.88, 0.36, w * 0.72);
+
+    pantsMat.color.copy(pantsBaseColor).multiplyScalar(wetDark);
+    bagMat.color.copy(bagBaseColor).multiplyScalar(wetDark);
+    shoeUpperMat.roughness = THREE.MathUtils.lerp(0.58, 0.28, w * 0.75);
+  };
+
   return {
     group,
-    leftLeg,
-    rightLeg,
-    leftArm,
-    rightArm,
+    leftLeg: leftLegRig.legPivot,
+    rightLeg: rightLegRig.legPivot,
+    leftArm: leftArmRig.armPivot,
+    rightArm: rightArmRig.armPivot,
     setWalkPhase,
     setUmbrellaVisible,
+    setWeatherSurface,
+    setPose,
     dispose: () => disposables.forEach((d) => d.dispose()),
   };
 }

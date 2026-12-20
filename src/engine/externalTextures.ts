@@ -14,19 +14,25 @@ export type OptionalPropTextureKey =
   | 'concreteAlbedo'
   | 'planterAlbedo'
   | 'metalAlbedo'
+  | 'galvanizedAlbedo'
   | 'soilAlbedo'
   | 'cubicleFront'
   | 'fabricAlbedo'
-  | 'umbrellaAlbedo';
+  | 'umbrellaAlbedo'
+  | 'pedestrianHeadAlbedo'
+  | 'pedestrianShoeAlbedo';
 
 const PROP_TEXTURE_CANDIDATES: Record<OptionalPropTextureKey, { stems: string[]; isColor: boolean }> = {
   concreteAlbedo: { stems: ['concrete_albedo', 'planter_concrete'], isColor: true },
   planterAlbedo: { stems: ['planter_albedo', 'flowerbed_albedo'], isColor: true },
   metalAlbedo: { stems: ['metal_albedo', 'signal_metal'], isColor: true },
+  galvanizedAlbedo: { stems: ['galvanized_albedo', 'streetlight_metal'], isColor: true },
   soilAlbedo: { stems: ['soil_albedo', 'planter_soil'], isColor: true },
   cubicleFront: { stems: ['cubicle_front', 'cabinet_front'], isColor: true },
   fabricAlbedo: { stems: ['fabric_albedo', 'coat_fabric'], isColor: true },
   umbrellaAlbedo: { stems: ['umbrella_albedo'], isColor: true },
+  pedestrianHeadAlbedo: { stems: ['pedestrian_head', 'hair_albedo'], isColor: true },
+  pedestrianShoeAlbedo: { stems: ['pedestrian_shoe', 'shoe_albedo'], isColor: true },
 };
 
 export interface LoadedCustomTextures {

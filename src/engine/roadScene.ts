@@ -28,6 +28,7 @@ import {
   type PedSignalRig,
   type SharedPropTextures,
   type SharedSignalLensTextures,
+  type StreetLightRig,
   type VehicleSignalRig,
 } from './models';
 import {
@@ -41,6 +42,7 @@ import {
   buildFoliageClusterTexture,
   buildGalvanizedMetalTexture,
   buildGrateTexture,
+  buildGuardrailTexture,
   buildPlanterFoliageCardTexture,
   buildPlanterMaterialTexture,
   buildRadialGlowTexture,
@@ -48,6 +50,7 @@ import {
   buildSidewalkTextures,
   buildSignalLensTexture,
   buildSoilTexture,
+  buildStreetLampOpticTexture,
   buildTactileBlockTexture,
   buildTireTrackTexture,
   buildWinterBranchTexture,
@@ -55,12 +58,13 @@ import {
   type SidewalkTextureSet,
 } from './proceduralTextures';
 
-const ROAD_LENGTH = 84;
+const BASE_ROAD_LENGTH = 84;
+const ROAD_LENGTH = 256; // exact 4 × MARKING_TILE_LEN (64m) for seamless ultra-wide overscan
+const ROAD_REPEAT_MULT = ROAD_LENGTH / BASE_ROAD_LENGTH;
 const PROP_TILE_LEN = 36;
-const PROP_TILE_OFFSETS = [-72, -36, 0, 36];
-const INTERSECTION_LOOP = 64;
+const PROP_TILE_OFFSETS = [-108, -72, -36, 0, 36, 72, 108]; // 7 × 36m = 252m ring buffer (wraps at ±126m far outside frustum)
+const MARKING_TILE_LEN = 64;
 const CROSSWALK_X = -3.4;
-const STOP_LINE_OFFSET = 2.31; // matches buildCrosswalkTexture stopX = w * 0.72 on 10.5m plane
 
 const _vec3 = new THREE.Vector3();
 const _raycaster = new THREE.Raycaster();
@@ -78,15 +82,30 @@ export interface GuideCornerScreenPoints {
 }
 
 interface PedestrianActor {
+  id: number;
   rig: PedestrianRig;
-  state: 'waiting' | 'crossing' | 'exiting';
+  state: 'entering' | 'waiting' | 'crossing' | 'exiting' | 'paused';
+  prePauseState: 'entering' | 'exiting';
   fromSide: 1 | -1; // +1 = +Z curb, -1 = -Z curb
   xOffset: number;
+  waitSlotX: number;
+  waitRow: 0 | 1 | 2;
   z: number;
+  laneBiasZ: number;
+  baseSpeedFactor: number; // -1..+1 personal slow/normal/brisk trait
   walkSpeed: number;
+  speedScale: number;
   waitTimer: number;
+  pauseTimer: number;
+  pauseTargetX: number | null;
+  pausePose: 'phone' | 'look';
+  hasPaused: boolean;
   gaitPhase: number;
   exitDir: 1 | -1;
+  retiring: boolean;
+  stuckTimer: number;
+  detourOffset: number;
+  detourDir: 1 | -1;
 }
 
 interface SprayParticle {
@@ -141,15 +160,27 @@ export class RoadDisplayEngine {
   // Core Groups
   private roadGroup: THREE.Group;
   private propTilesGroup: THREE.Group;
+  private treeRingGroup: THREE.Group;
+  private planterRingGroup: THREE.Group;
   private intersectionGroup: THREE.Group;
+  private crosswalkClonesGroup: THREE.Group;
   private curbRampGroup: THREE.Group;
   private guardrailGroup: THREE.Group;
+  private streetLightGroup: THREE.Group;
   private signalGroup: THREE.Group;
   private pedGroup: THREE.Group;
+  private crosswalkCloneMeshes: THREE.Mesh[] = [];
   private trackGroup: THREE.Group;
   private weatherGroup: THREE.Group;
   private staticObstacleAABBs: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
   private tileObstacleAABBs: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
+  private treeObstacleAABBs: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
+  private planterObstacleAABBs: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }> = [];
+  private treeRingItems: Array<{ group: THREE.Group; baseX: number }> = [];
+  private planterRingItems: Array<{ group: THREE.Group; baseX: number }> = [];
+  private treeTotalSpan = 252;
+  private planterTotalSpan = 252;
+  private currentPlanterInnerEdgeZ = 3.2;
 
   // Road meshes & shader uniforms
   private outerGround!: THREE.Mesh;
@@ -163,6 +194,7 @@ export class RoadDisplayEngine {
     uSnowRutClear: { value: number };
     uRainRate: { value: number };
     uRoadHalfW: { value: number };
+    uCwPlaneW: { value: number };
     uScrollX: { value: number };
     uIntersectionX: { value: number };
     uGuideCenterZ: { value: number };
@@ -183,7 +215,10 @@ export class RoadDisplayEngine {
   private curbMat!: THREE.MeshStandardMaterial;
   private tactileNorth!: THREE.Mesh;
   private tactileSouth!: THREE.Mesh;
+  private tactileShadowNorth!: THREE.Mesh;
+  private tactileShadowSouth!: THREE.Mesh;
   private tactileMat!: THREE.MeshStandardMaterial;
+  private tactileWarnMat!: THREE.MeshStandardMaterial;
   private gutterNorth!: THREE.Mesh;
   private gutterSouth!: THREE.Mesh;
   private grateMat!: THREE.MeshStandardMaterial;
@@ -196,8 +231,24 @@ export class RoadDisplayEngine {
   private rutTrackTex: THREE.CanvasTexture;
   private asphaltTexSet: AsphaltTextureSet | null = null;
   private sidewalkTexSet: SidewalkTextureSet | null = null;
-  private tactileTexSet: { albedo: THREE.CanvasTexture; normal: THREE.CanvasTexture; dispose: () => void } | null = null;
-  private curbTexSet: { albedo: THREE.CanvasTexture; normal: THREE.CanvasTexture; dispose: () => void } | null = null;
+  private tactileTexSet: {
+    albedo: THREE.CanvasTexture;
+    normal: THREE.CanvasTexture;
+    roughness: THREE.CanvasTexture;
+    dispose: () => void;
+  } | null = null;
+  private tactileWarnTexSet: {
+    albedo: THREE.CanvasTexture;
+    normal: THREE.CanvasTexture;
+    roughness: THREE.CanvasTexture;
+    dispose: () => void;
+  } | null = null;
+  private curbTexSet: {
+    albedo: THREE.CanvasTexture;
+    normal: THREE.CanvasTexture;
+    roughness: THREE.CanvasTexture;
+    dispose: () => void;
+  } | null = null;
   private grateTexSet: {
     albedo: THREE.CanvasTexture;
     roughness: THREE.CanvasTexture;
@@ -212,9 +263,31 @@ export class RoadDisplayEngine {
   private winterCardTex: THREE.CanvasTexture | null = null;
   private planterCardTex: THREE.CanvasTexture | null = null;
   private housingMetalTexSet!: { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture; dispose: () => void };
-  private galvanizedTexSet!: { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture; dispose: () => void };
+  private galvanizedTexSet!: {
+    map: THREE.CanvasTexture;
+    roughnessMap: THREE.CanvasTexture;
+    normalMap: THREE.CanvasTexture;
+    dispose: () => void;
+  };
+  private streetLampOpticTexSet!: {
+    map: THREE.CanvasTexture;
+    emissiveMap: THREE.CanvasTexture;
+    roughnessMap: THREE.CanvasTexture;
+    dispose: () => void;
+  };
+  private guardrailTexSet: {
+    map: THREE.CanvasTexture;
+    roughnessMap: THREE.CanvasTexture;
+    normalMap: THREE.CanvasTexture;
+    dispose: () => void;
+  } | null = null;
   private concretePropTexSet!: { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture; dispose: () => void };
-  private planterFrameTexSet: { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture; dispose: () => void } | null = null;
+  private planterFrameTexSet: {
+    map: THREE.CanvasTexture;
+    roughnessMap: THREE.CanvasTexture;
+    normalMap: THREE.CanvasTexture;
+    dispose: () => void;
+  } | null = null;
   private soilTex: THREE.CanvasTexture | null = null;
   private externalTex: LoadedCustomTextures | null = null;
   private customStatuses: CustomTextureStatusMap = {
@@ -244,9 +317,17 @@ export class RoadDisplayEngine {
   // Traffic signals & props disposers
   private vehicleSignals: VehicleSignalRig[] = [];
   private pedSignals: PedSignalRig[] = [];
-  private streetLights: Array<{ setLit: (on: boolean) => void; dispose: () => void }> = [];
+  private streetLights: StreetLightRig[] = [];
+  private streetLightSpots: THREE.SpotLight[] = [];
+  private streetLightSpotIds: number[] = [-1, -1, -1, -1, -1, -1];
+  private streetLightSpotDists: number[] = [0, 0, 0, 0, 0, 0];
+  private currentParticleLightMul = 1.0;
+  private currentSignalGlowMul = 1.0;
+  private currentBgBaseColor = new THREE.Color(0x323f4d);
+  private propTileGroups: THREE.Group[] = [];
   private propDisposers: Array<() => void> = [];
   private pedestrians: PedestrianActor[] = [];
+  private nextPedId = 1;
 
   // State & dirty keys
   private config: RoadDisplayConfig;
@@ -354,7 +435,7 @@ export class RoadDisplayEngine {
     this.envRT = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     this.scene.environment = this.envRT.texture;
 
-    this.camera = new THREE.PerspectiveCamera(40, w / h, 0.25, 220);
+    this.camera = new THREE.PerspectiveCamera(40, w / h, 0.25, 460);
 
     // World root rotated by headingDeg (0 = travel toward -X / screen left)
     this.worldRoot = new THREE.Group();
@@ -362,18 +443,31 @@ export class RoadDisplayEngine {
 
     this.roadGroup = new THREE.Group();
     this.propTilesGroup = new THREE.Group();
+    this.treeRingGroup = new THREE.Group();
+    this.planterRingGroup = new THREE.Group();
     this.intersectionGroup = new THREE.Group();
+    this.crosswalkClonesGroup = new THREE.Group();
     this.curbRampGroup = new THREE.Group();
     this.guardrailGroup = new THREE.Group();
+    this.streetLightGroup = new THREE.Group();
     this.signalGroup = new THREE.Group();
     this.pedGroup = new THREE.Group();
     this.trackGroup = new THREE.Group();
     this.weatherGroup = new THREE.Group();
     this.intersectionGroup.position.x = CROSSWALK_X;
-    this.intersectionGroup.add(this.curbRampGroup, this.guardrailGroup, this.signalGroup, this.pedGroup);
+    this.intersectionGroup.add(
+      this.crosswalkClonesGroup,
+      this.curbRampGroup,
+      this.guardrailGroup,
+      this.streetLightGroup,
+      this.signalGroup,
+      this.pedGroup,
+    );
     this.worldRoot.add(
       this.roadGroup,
       this.propTilesGroup,
+      this.treeRingGroup,
+      this.planterRingGroup,
       this.intersectionGroup,
       this.trackGroup,
       this.weatherGroup,
@@ -386,13 +480,13 @@ export class RoadDisplayEngine {
     this.sunLight = new THREE.DirectionalLight(0xfff3e0, initialConfig.sunIntensity);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
-    const d = 24;
+    const d = 38;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 2;
-    this.sunLight.shadow.camera.far = 90;
+    this.sunLight.shadow.camera.far = 115;
     this.sunLight.shadow.bias = -0.00035;
     this.sunLight.shadow.normalBias = 0.02;
     this.sunLight.shadow.radius = initialConfig.shadowSoftness;
@@ -403,6 +497,15 @@ export class RoadDisplayEngine {
     this.fillLight.position.set(-18, 16, -20);
     this.scene.add(this.fillLight);
 
+    // Pooled SpotLights attached to streetLightGroup for real PBR streetlight pools near camera
+    for (let i = 0; i < 6; i++) {
+      const spot = new THREE.SpotLight(0xffd9a0, 0, 26, 0.94, 0.78, 2.0);
+      spot.castShadow = false;
+      this.streetLightGroup.add(spot);
+      this.streetLightGroup.add(spot.target);
+      this.streetLightSpots.push(spot);
+    }
+
     // Shared uniforms for asphalt, markings & crosswalk PBR shader extensions
     this.asphaltUniforms = {
       uTime: { value: 0 },
@@ -412,6 +515,7 @@ export class RoadDisplayEngine {
       uSnowRutClear: { value: 0.65 },
       uRainRate: { value: 0 },
       uRoadHalfW: { value: 3.25 },
+      uCwPlaneW: { value: 10.5 },
       uScrollX: { value: 0 },
       uIntersectionX: { value: CROSSWALK_X },
       uGuideCenterZ: { value: 1.625 },
@@ -440,6 +544,7 @@ export class RoadDisplayEngine {
     this.barkTexSet = buildBarkTexture(this.anisotropy);
     this.housingMetalTexSet = buildDieCastMetalTexture(0x282f38, 81123, this.anisotropy);
     this.galvanizedTexSet = buildGalvanizedMetalTexture(this.anisotropy);
+    this.streetLampOpticTexSet = buildStreetLampOpticTexture(this.anisotropy);
     this.concretePropTexSet = buildConcretePropTexture(0x9a9ea0, 44109, this.anisotropy);
 
     this.initRoadMeshes();
@@ -485,7 +590,8 @@ export class RoadDisplayEngine {
     const laneW = lane.baseLaneWidth * this.config.laneWidthScale * guideFactor;
     const roadW = laneW * lane.totalLanes;
     const roadHalfW = roadW * 0.5;
-    const sidewalkW = Math.max(4.8, 4.8 * Math.max(0.84, guideFactor * 0.92));
+    const baseSidewalkW = 5.85 * this.config.sidewalkWidthScale;
+    const sidewalkW = Math.max(4.6, baseSidewalkW * Math.max(0.85, guideFactor * 0.94));
     // Forward traffic (+Z lower half on Japanese left-hand drive)
     const forwardLaneCenterZ =
       lane.isOneWay
@@ -494,9 +600,49 @@ export class RoadDisplayEngine {
     return { lane, guideFactor, laneW, roadW, roadHalfW, sidewalkW, forwardLaneCenterZ };
   }
 
+  private getIntersectionLoopMeters(): number {
+    return this.config.crosswalkLoopMeters;
+  }
+
+  private getIntersectionAnchorSlots(loopMeters: number): number[] {
+    if (loopMeters <= 64) return [-2, -1, 0, 1, 2];
+    return [-1, 0, 1];
+  }
+
+  private disableFrustumCulling(obj: THREE.Object3D): void {
+    obj.traverse((child) => {
+      child.frustumCulled = false;
+    });
+  }
+
+  private applyRoadLengthRepeat(tex: THREE.Texture | null | undefined, baseX?: number): void {
+    if (!tex) return;
+    if (tex.userData.baseRepeatX === undefined) {
+      tex.userData.baseRepeatX = baseX ?? tex.repeat.x;
+    }
+    tex.repeat.x = (tex.userData.baseRepeatX as number) * ROAD_REPEAT_MULT;
+  }
+
+  private getCrosswalkLayout() {
+    const c = this.config;
+    const { guideFactor } = this.getRoadMetrics();
+    const cwW = THREE.MathUtils.clamp(c.crosswalkWidth * guideFactor, 1.8, 16.0);
+    const cwHalfW = cwW * 0.5;
+    const stopGap = THREE.MathUtils.clamp(c.crosswalkStopGap * guideFactor, 0.45, 14.0);
+    const stopLineThick = 0.48 * THREE.MathUtils.clamp(guideFactor * 0.95, 0.85, 1.45);
+    const stopLineOffset = cwHalfW + stopGap + stopLineThick * 0.5;
+    const margin = 0.65;
+    const planeHalfW = cwHalfW + (c.stopLineEnabled ? stopGap + stopLineThick : 0) + margin;
+    const planeW = Math.max(8.0, planeHalfW * 2);
+    const effectiveCwWear = c.crosswalkWearLinked
+      ? THREE.MathUtils.clamp(c.markingWear + c.crosswalkWearBias, 0, 1)
+      : c.crosswalkWear;
+    return { cwW, cwHalfW, stopGap, stopLineThick, stopLineOffset, planeW, effectiveCwWear };
+  }
+
   private initRoadMeshes(): void {
     // Extended outdoor terrain apron fading naturally into fog
-    const outerGeo = new THREE.PlaneGeometry(240, 240);
+    const outerGeo = new THREE.PlaneGeometry(480, 480);
     outerGeo.rotateX(-Math.PI / 2);
     const outerMat = new THREE.MeshStandardMaterial({
       color: 0x3b434b,
@@ -506,6 +652,7 @@ export class RoadDisplayEngine {
     this.outerGround = new THREE.Mesh(outerGeo, outerMat);
     this.outerGround.position.y = -0.04;
     this.outerGround.receiveShadow = true;
+    this.outerGround.frustumCulled = false;
     this.roadGroup.add(this.outerGround);
 
     // Asphalt PBR material extended via onBeforeCompile for wetness, puddles, rain ripples & snow mask
@@ -629,6 +776,7 @@ export class RoadDisplayEngine {
     roadGeo.rotateX(-Math.PI / 2);
     this.asphaltMesh = new THREE.Mesh(roadGeo, this.asphaltMat);
     this.asphaltMesh.receiveShadow = true;
+    this.asphaltMesh.frustumCulled = false;
     this.roadGroup.add(this.asphaltMesh);
 
     // Shared weather/puddle/snow compositing shader for smooth anti-aliased painted markings
@@ -641,10 +789,10 @@ export class RoadDisplayEngine {
       mat.onBeforeCompile = (shader) => {
         Object.assign(shader.uniforms, this.asphaltUniforms);
         const vertPosExpr = isCrosswalk
-          ? 'vec2(transformed.x + uIntersectionX, transformed.z * uRoadHalfW * 2.0)'
+          ? 'vec2(transformed.x * uCwPlaneW + uIntersectionX, transformed.z * uRoadHalfW * 2.0)'
           : 'vec2(transformed.x, transformed.z * uRoadHalfW * 2.0)';
         shader.vertexShader =
-          `uniform float uRoadHalfW;\nuniform float uIntersectionX;\nvarying vec2 vRdMarkPos;\n` +
+          `uniform float uRoadHalfW;\nuniform float uCwPlaneW;\nuniform float uIntersectionX;\nvarying vec2 vRdMarkPos;\n` +
           shader.vertexShader.replace(
             '#include <worldpos_vertex>',
             `#include <worldpos_vertex>\nvRdMarkPos = ${vertPosExpr};`,
@@ -746,12 +894,13 @@ export class RoadDisplayEngine {
       polygonOffsetUnits: -1,
       depthWrite: false,
     });
-    attachMarkingWeatherShader(this.markingsMat, 'rd-markings-v3', false);
+    attachMarkingWeatherShader(this.markingsMat, 'rd-markings-v4', false);
     const markGeo = new THREE.PlaneGeometry(ROAD_LENGTH, 1);
     markGeo.rotateX(-Math.PI / 2);
     this.markingsMesh = new THREE.Mesh(markGeo, this.markingsMat);
     this.markingsMesh.position.y = 0.014;
     this.markingsMesh.receiveShadow = true;
+    this.markingsMesh.frustumCulled = false;
     this.roadGroup.add(this.markingsMesh);
 
     // Crosswalk & stop line locked to intersectionGroup (scrolls seamlessly with world)
@@ -767,12 +916,13 @@ export class RoadDisplayEngine {
       polygonOffsetUnits: -2,
       depthWrite: false,
     });
-    attachMarkingWeatherShader(this.crosswalkMat, 'rd-crosswalk-v3', true);
-    const cwGeo = new THREE.PlaneGeometry(10.5, 1);
+    attachMarkingWeatherShader(this.crosswalkMat, 'rd-crosswalk-v4', true);
+    const cwGeo = new THREE.PlaneGeometry(1, 1);
     cwGeo.rotateX(-Math.PI / 2);
     this.crosswalkMesh = new THREE.Mesh(cwGeo, this.crosswalkMat);
     this.crosswalkMesh.position.set(0, 0.018, 0);
     this.crosswalkMesh.receiveShadow = true;
+    this.crosswalkMesh.frustumCulled = false;
     this.intersectionGroup.add(this.crosswalkMesh);
 
     // Delicate top snow veil over markings when snow accumulation is strong
@@ -789,6 +939,7 @@ export class RoadDisplayEngine {
     this.snowOverlayMesh = new THREE.Mesh(soGeo, this.snowOverlayMat);
     this.snowOverlayMesh.position.y = 0.022;
     this.snowOverlayMesh.receiveShadow = true;
+    this.snowOverlayMesh.frustumCulled = false;
     this.roadGroup.add(this.snowOverlayMesh);
 
     // Sidewalks, curbs, tactile blocks, drainage gutters
@@ -797,9 +948,11 @@ export class RoadDisplayEngine {
     this.sidewalkNorth = new THREE.Mesh(swGeo, this.sidewalkMat);
     this.sidewalkNorth.position.y = 0.07;
     this.sidewalkNorth.receiveShadow = true;
+    this.sidewalkNorth.frustumCulled = false;
     this.sidewalkSouth = new THREE.Mesh(swGeo, this.sidewalkMat);
     this.sidewalkSouth.position.y = 0.07;
     this.sidewalkSouth.receiveShadow = true;
+    this.sidewalkSouth.frustumCulled = false;
     this.roadGroup.add(this.sidewalkNorth, this.sidewalkSouth);
 
     this.curbMat = new THREE.MeshStandardMaterial({ color: 0x9aa0a6, roughness: 0.85, metalness: 0.05, envMapIntensity: 0.44 });
@@ -808,22 +961,46 @@ export class RoadDisplayEngine {
     this.curbNorth.position.y = 0.08;
     this.curbNorth.castShadow = true;
     this.curbNorth.receiveShadow = true;
+    this.curbNorth.frustumCulled = false;
     this.curbSouth = new THREE.Mesh(curbGeo, this.curbMat);
     this.curbSouth.position.y = 0.08;
     this.curbSouth.castShadow = true;
     this.curbSouth.receiveShadow = true;
+    this.curbSouth.frustumCulled = false;
     this.roadGroup.add(this.curbNorth, this.curbSouth);
 
-    this.tactileMat = new THREE.MeshStandardMaterial({ roughness: 0.72, metalness: 0.02 });
-    const tacGeo = new THREE.PlaneGeometry(ROAD_LENGTH, 0.44);
+    this.tactileMat = new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.02, envMapIntensity: 0.45 });
+    this.tactileWarnMat = new THREE.MeshStandardMaterial({ roughness: 0.96, metalness: 0.02, envMapIntensity: 0.45 });
+    // Unit-width (1.0m) Z geometry so mesh.scale.z = tacSize guarantees exact 1:1 square world dimensions
+    const tacGeo = new THREE.PlaneGeometry(ROAD_LENGTH, 1.0);
     tacGeo.rotateX(-Math.PI / 2);
+    const tacShadowMat = new THREE.MeshBasicMaterial({
+      color: 0x161410,
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+    });
+    this.tactileShadowNorth = new THREE.Mesh(tacGeo, tacShadowMat);
+    this.tactileShadowNorth.position.y = 0.1445;
+    this.tactileShadowNorth.frustumCulled = false;
+    this.tactileShadowSouth = new THREE.Mesh(tacGeo, tacShadowMat);
+    this.tactileShadowSouth.position.y = 0.1445;
+    this.tactileShadowSouth.frustumCulled = false;
+
     this.tactileNorth = new THREE.Mesh(tacGeo, this.tactileMat);
-    this.tactileNorth.position.y = 0.146;
+    this.tactileNorth.position.y = 0.147;
     this.tactileNorth.receiveShadow = true;
+    this.tactileNorth.frustumCulled = false;
     this.tactileSouth = new THREE.Mesh(tacGeo, this.tactileMat);
-    this.tactileSouth.position.y = 0.146;
+    this.tactileSouth.position.y = 0.147;
     this.tactileSouth.receiveShadow = true;
-    this.roadGroup.add(this.tactileNorth, this.tactileSouth);
+    this.tactileSouth.frustumCulled = false;
+    this.roadGroup.add(
+      this.tactileShadowNorth,
+      this.tactileShadowSouth,
+      this.tactileNorth,
+      this.tactileSouth,
+    );
 
     this.grateMat = new THREE.MeshStandardMaterial({ roughness: 0.48, metalness: 0.72 });
     const grGeo = new THREE.PlaneGeometry(ROAD_LENGTH, 0.48);
@@ -831,9 +1008,11 @@ export class RoadDisplayEngine {
     this.gutterNorth = new THREE.Mesh(grGeo, this.grateMat);
     this.gutterNorth.position.y = 0.012;
     this.gutterNorth.receiveShadow = true;
+    this.gutterNorth.frustumCulled = false;
     this.gutterSouth = new THREE.Mesh(grGeo, this.grateMat);
     this.gutterSouth.position.y = 0.012;
     this.gutterSouth.receiveShadow = true;
+    this.gutterSouth.frustumCulled = false;
     this.roadGroup.add(this.gutterNorth, this.gutterSouth);
   }
 
@@ -966,19 +1145,51 @@ export class RoadDisplayEngine {
       housingMetal: ext?.metalAlbedo
         ? { map: ext.metalAlbedo, roughnessMap: this.housingMetalTexSet.roughnessMap }
         : { map: this.housingMetalTexSet.map, roughnessMap: this.housingMetalTexSet.roughnessMap },
-      galvanized: { map: this.galvanizedTexSet.map, roughnessMap: this.galvanizedTexSet.roughnessMap },
+      galvanized: ext?.galvanizedAlbedo
+        ? {
+            map: ext.galvanizedAlbedo,
+            roughnessMap: this.galvanizedTexSet.roughnessMap,
+            normalMap: this.galvanizedTexSet.normalMap,
+          }
+        : {
+            map: this.galvanizedTexSet.map,
+            roughnessMap: this.galvanizedTexSet.roughnessMap,
+            normalMap: this.galvanizedTexSet.normalMap,
+          },
+      streetLampOptic: {
+        map: this.streetLampOpticTexSet.map,
+        emissiveMap: this.streetLampOpticTexSet.emissiveMap,
+        roughnessMap: this.streetLampOpticTexSet.roughnessMap,
+      },
+      guardrail: this.guardrailTexSet
+        ? {
+            map: this.guardrailTexSet.map,
+            roughnessMap: this.guardrailTexSet.roughnessMap,
+            normalMap: this.guardrailTexSet.normalMap,
+          }
+        : undefined,
       concrete: ext?.concreteAlbedo
         ? { map: ext.concreteAlbedo, roughnessMap: this.concretePropTexSet.roughnessMap }
         : { map: this.concretePropTexSet.map, roughnessMap: this.concretePropTexSet.roughnessMap },
       planterFrame: ext?.planterAlbedo
-        ? { map: ext.planterAlbedo, roughnessMap: this.planterFrameTexSet?.roughnessMap }
+        ? {
+            map: ext.planterAlbedo,
+            roughnessMap: this.planterFrameTexSet?.roughnessMap,
+            normalMap: this.planterFrameTexSet?.normalMap,
+          }
         : this.planterFrameTexSet
-          ? { map: this.planterFrameTexSet.map, roughnessMap: this.planterFrameTexSet.roughnessMap }
+          ? {
+              map: this.planterFrameTexSet.map,
+              roughnessMap: this.planterFrameTexSet.roughnessMap,
+              normalMap: this.planterFrameTexSet.normalMap,
+            }
           : undefined,
       soil: ext?.soilAlbedo || this.soilTex || undefined,
       cubicleFront: ext?.cubicleFront || this.cubicleFrontTex,
       fabricOverride: ext?.fabricAlbedo || undefined,
       umbrellaOverride: ext?.umbrellaAlbedo || undefined,
+      headOverride: ext?.pedestrianHeadAlbedo || undefined,
+      shoeOverride: ext?.pedestrianShoeAlbedo || undefined,
     };
   }
 
@@ -993,11 +1204,28 @@ export class RoadDisplayEngine {
   public applyConfig(next: RoadDisplayConfig, force = false): void {
     this.config = { ...next };
 
+    // Master brightness (0.00 = true night / pitch-black lights-out, 1.00 = nominal outdoor daylight)
+    const mb = THREE.MathUtils.clamp(next.masterBrightness, 0, 2.0);
+    const hasActiveSl = next.nightStreetLights && next.streetLightIntensity > 0.001;
+    const worldLightMul = mb <= 0 ? 0 : Math.pow(mb, 1.35);
+    const envMul = mb <= 0 ? 0 : Math.pow(mb, 1.25);
+    const nightExposureFloor = hasActiveSl ? 0.38 : 0.0;
+    this.renderer.toneMappingExposure =
+      mb <= 1
+        ? THREE.MathUtils.lerp(nightExposureFloor, 0.96, Math.pow(mb, 0.72))
+        : 0.96 + (mb - 1) * 0.56;
+    this.scene.environmentIntensity = envMul;
+    this.currentParticleLightMul = Math.max(worldLightMul, hasActiveSl ? 0.14 : 0);
+    this.currentSignalGlowMul =
+      mb <= 0 && !hasActiveSl
+        ? 0.0
+        : THREE.MathUtils.lerp(0.24, 1.0, Math.min(mb, 1)) * (mb > 1 ? 1 + (mb - 1) * 0.28 : 1);
+
     // Lighting & atmosphere
     const sunColor = kelvinToHex(next.sunTempK);
     this.sunLight.color.setHex(sunColor);
     const weatherDim = next.weather === 'rain' ? 0.55 : next.weather === 'cloudy' ? 0.65 : next.weather === 'snow' ? 0.72 : 1.0;
-    this.sunLight.intensity = next.sunIntensity * weatherDim;
+    this.sunLight.intensity = next.sunIntensity * weatherDim * worldLightMul;
 
     const az = THREE.MathUtils.degToRad(next.sunAzimuthDeg);
     const el = THREE.MathUtils.degToRad(next.sunElevationDeg);
@@ -1008,10 +1236,11 @@ export class RoadDisplayEngine {
       Math.cos(el) * Math.sin(az) * dist,
     );
     this.sunLight.shadow.radius = next.shadowSoftness;
-    this.hemiLight.intensity = next.ambientIntensity;
+    this.hemiLight.intensity = next.ambientIntensity * worldLightMul;
+    this.fillLight.intensity = 0.26 * worldLightMul;
 
     // Sky/ground diffused fill tint adapts naturally to weather, snow & sun color temperature
-    const isDark = next.sunIntensity < 0.7;
+    const isDark = next.sunIntensity < 0.7 || mb < 0.35;
     const skyTint = isDark
       ? 0x4b5e78
       : next.weather === 'snow'
@@ -1027,7 +1256,7 @@ export class RoadDisplayEngine {
     this.hemiLight.color.setHex(skyTint);
     this.hemiLight.groundColor.setHex(groundTint);
 
-    // Sky/horizon fog color adapts seamlessly to weather, snow & time of day
+    // Sky/horizon fog color adapts seamlessly to weather, snow, time of day & master brightness
     const bgHex =
       isDark
         ? 0x111824
@@ -1040,14 +1269,19 @@ export class RoadDisplayEngine {
               : next.sunTempK < 3800
                 ? 0x4b3b3a
                 : 0x323f4d;
-    (this.scene.background as THREE.Color).setHex(bgHex);
-    (this.scene.fog as THREE.FogExp2).color.setHex(bgHex);
+    const bgMul = mb <= 0 ? 0 : Math.min(1.35, Math.pow(mb, 1.25));
+    this.currentBgBaseColor.setHex(bgHex).multiplyScalar(bgMul);
+    (this.scene.background as THREE.Color).copy(this.currentBgBaseColor);
+    (this.scene.fog as THREE.FogExp2).color.copy(this.currentBgBaseColor);
     (this.scene.fog as THREE.FogExp2).density = next.weather === 'snow' ? 0.018 : next.weather === 'rain' ? 0.016 : 0.009;
 
     const outerMat = this.outerGround.material as THREE.MeshStandardMaterial;
-    outerMat.color.setHex(
-      next.snowAmount > 0.45 ? 0xdbe3eb : isDark ? 0x20262e : next.season === 'autumn' ? 0x46443a : 0x39433d,
-    );
+    const outerMul = mb <= 0 && !hasActiveSl ? 0 : THREE.MathUtils.lerp(hasActiveSl ? 0.65 : 0.0, 1.0, Math.min(mb, 1));
+    outerMat.color
+      .setHex(
+        next.snowAmount > 0.45 ? 0xdbe3eb : isDark ? 0x20262e : next.season === 'autumn' ? 0x46443a : 0x39433d,
+      )
+      .multiplyScalar(outerMul);
 
     if (force) {
       this.prevAsphaltKey = '';
@@ -1068,10 +1302,15 @@ export class RoadDisplayEngine {
     const { lane, guideFactor, roadW, roadHalfW, sidewalkW, forwardLaneCenterZ } = this.getRoadMetrics();
 
     // Update road mesh dimensions
+    const cwLayout = this.getCrosswalkLayout();
     this.asphaltMesh.scale.set(1, 1, roadW);
     this.markingsMesh.scale.set(1, 1, roadW);
-    this.crosswalkMesh.scale.set(1, 1, roadW);
+    this.crosswalkMesh.scale.set(cwLayout.planeW, 1, roadW);
+    for (const clone of this.crosswalkCloneMeshes) {
+      clone.scale.set(cwLayout.planeW, 1, roadW);
+    }
     this.snowOverlayMesh.scale.set(1, 1, roadW);
+    this.asphaltUniforms.uCwPlaneW.value = cwLayout.planeW;
 
     this.sidewalkNorth.scale.set(1, 1, sidewalkW);
     this.sidewalkNorth.position.z = -(roadHalfW + sidewalkW * 0.5 + 0.14);
@@ -1081,10 +1320,21 @@ export class RoadDisplayEngine {
     this.curbNorth.position.z = -(roadHalfW + 0.11);
     this.curbSouth.position.z = roadHalfW + 0.11;
 
+    // Strict 1:1 square tactile block dimensions following tactileTileSize & guideFactor
+    const tacSize = THREE.MathUtils.clamp(c.tactileTileSize * guideFactor, 0.16, 1.2);
+    const tacCenterOffset = roadHalfW + 0.36 + tacSize + 0.06 + tacSize * 0.5;
     this.tactileNorth.visible = c.tactileBlockEnabled;
     this.tactileSouth.visible = c.tactileBlockEnabled;
-    this.tactileNorth.position.z = -(roadHalfW + 0.72);
-    this.tactileSouth.position.z = roadHalfW + 0.72;
+    this.tactileShadowNorth.visible = c.tactileBlockEnabled;
+    this.tactileShadowSouth.visible = c.tactileBlockEnabled;
+    this.tactileNorth.scale.set(1, 1, tacSize);
+    this.tactileSouth.scale.set(1, 1, tacSize);
+    this.tactileNorth.position.z = -tacCenterOffset;
+    this.tactileSouth.position.z = tacCenterOffset;
+    this.tactileShadowNorth.scale.set(1, 1, tacSize + 0.055);
+    this.tactileShadowSouth.scale.set(1, 1, tacSize + 0.055);
+    this.tactileShadowNorth.position.z = -tacCenterOffset;
+    this.tactileShadowSouth.position.z = tacCenterOffset;
 
     const gutterW = 0.48 * c.gutterScale;
     this.gutterNorth.visible = c.gutterEnabled;
@@ -1110,9 +1360,9 @@ export class RoadDisplayEngine {
       const extAlbedo = useExt && useExt.asphaltAlbedo;
       const extRough = useExt && useExt.asphaltRoughness;
       const extNorm = useExt && useExt.asphaltNormal;
-      if (extAlbedo) extAlbedo.repeat.set(6, 2);
-      if (extRough) extRough.repeat.set(6, 2);
-      if (extNorm) extNorm.repeat.set(6, 2);
+      this.applyRoadLengthRepeat(extAlbedo || this.asphaltTexSet.albedo, extAlbedo ? 6 : undefined);
+      this.applyRoadLengthRepeat(extRough || this.asphaltTexSet.roughness, extRough ? 6 : undefined);
+      this.applyRoadLengthRepeat(extNorm || this.asphaltTexSet.normal, extNorm ? 6 : undefined);
       this.asphaltMat.map = extAlbedo || this.asphaltTexSet.albedo;
       this.asphaltMat.roughnessMap = extRough || this.asphaltTexSet.roughness;
       this.asphaltMat.normalMap = extNorm || this.asphaltTexSet.normal;
@@ -1120,7 +1370,7 @@ export class RoadDisplayEngine {
       this.asphaltMat.needsUpdate = true;
     }
 
-    // Road markings & crosswalk with separated `destination-out` wear mask
+    // Road markings & crosswalk with separated `destination-out` wear mask & dynamic auto-layout
     const markKey = [
       c.laneConfig,
       c.laneWidthScale.toFixed(2),
@@ -1128,6 +1378,13 @@ export class RoadDisplayEngine {
       (c.guideWidth * c.guideScaleMult).toFixed(2),
       c.centerLineYellow,
       c.crosswalkEnabled,
+      c.crosswalkWidth.toFixed(2),
+      c.crosswalkStripeCount,
+      c.crosswalkStripeRatio.toFixed(2),
+      c.crosswalkStopGap.toFixed(2),
+      c.crosswalkWearLinked,
+      c.crosswalkWearBias.toFixed(2),
+      c.crosswalkWear.toFixed(2),
       c.stopLineEnabled,
       c.diamondMarkEnabled,
       c.speedLimit,
@@ -1136,6 +1393,7 @@ export class RoadDisplayEngine {
       c.busPriorityEnabled,
       c.markingWear.toFixed(2),
       c.markingScale.toFixed(2),
+      c.markingOrientationSync,
     ].join('|');
     if (markKey !== this.prevMarkingsKey) {
       this.prevMarkingsKey = markKey;
@@ -1157,13 +1415,17 @@ export class RoadDisplayEngine {
           busPriorityEnabled: c.busPriorityEnabled,
           markingWear: c.markingWear,
           markingScale: c.markingScale,
+          markingOrientationSync: c.markingOrientationSync,
+          crosswalkWidthMeters: cwLayout.cwW,
+          crosswalkStopGapMeters: cwLayout.stopGap,
+          stopLineThickMeters: cwLayout.stopLineThick,
           scrollMode: 'loop',
-          tileLengthMeters: INTERSECTION_LOOP,
+          tileLengthMeters: MARKING_TILE_LEN,
           roadWidthMeters: roadW,
         },
         this.anisotropy,
       );
-      this.markingsTex.repeat.set(ROAD_LENGTH / INTERSECTION_LOOP, 1);
+      this.markingsTex.repeat.set(ROAD_LENGTH / MARKING_TILE_LEN, 1);
       this.markingsMat.map = this.markingsTex;
       this.markingsMat.needsUpdate = true;
 
@@ -1176,7 +1438,13 @@ export class RoadDisplayEngine {
           forwardLanes: lane.forwardLanes,
           opposingLanes: lane.opposingLanes,
           isOneWay: lane.isOneWay,
-          markingWear: c.markingWear,
+          markingWear: cwLayout.effectiveCwWear,
+          planeWidthMeters: cwLayout.planeW,
+          crosswalkWidthMeters: cwLayout.cwW,
+          stripeCount: c.crosswalkStripeCount,
+          stripeRatio: c.crosswalkStripeRatio,
+          stopGapMeters: cwLayout.stopGap,
+          stopLineThickMeters: cwLayout.stopLineThick,
         },
         this.anisotropy,
       );
@@ -1207,24 +1475,42 @@ export class RoadDisplayEngine {
         this.anisotropy,
       );
       const useExt = c.customTexturesEnabled && this.externalTex?.textures.sidewalkAlbedo;
+      this.applyRoadLengthRepeat(useExt || this.sidewalkTexSet.albedo);
+      this.applyRoadLengthRepeat(this.sidewalkTexSet.normal);
+      this.applyRoadLengthRepeat(this.sidewalkTexSet.roughness);
       this.sidewalkMat.map = useExt || this.sidewalkTexSet.albedo;
       this.sidewalkMat.normalMap = this.sidewalkTexSet.normal;
       this.sidewalkMat.roughnessMap = this.sidewalkTexSet.roughness;
       this.sidewalkMat.needsUpdate = true;
 
       if (!this.tactileTexSet) {
-        this.tactileTexSet = buildTactileBlockTexture(this.anisotropy);
+        this.tactileTexSet = buildTactileBlockTexture(this.anisotropy, 'guide');
         this.tactileMat.map = this.tactileTexSet.albedo;
         this.tactileMat.normalMap = this.tactileTexSet.normal;
+        this.tactileMat.roughnessMap = this.tactileTexSet.roughness;
+        this.tactileMat.normalScale.set(0.95, 0.95);
         this.tactileMat.needsUpdate = true;
       }
-      this.tactileMat.color.setHex(c.sidewalkPattern === 'tactile-accent' ? 0xf2e2a0 : 0xdad2bc);
+      if (!this.tactileWarnTexSet) {
+        this.tactileWarnTexSet = buildTactileBlockTexture(this.anisotropy, 'warning');
+        this.tactileWarnMat.map = this.tactileWarnTexSet.albedo;
+        this.tactileWarnMat.normalMap = this.tactileWarnTexSet.normal;
+        this.tactileWarnMat.roughnessMap = this.tactileWarnTexSet.roughness;
+        this.tactileWarnMat.normalScale.set(0.95, 0.95);
+        this.tactileWarnMat.needsUpdate = true;
+      }
+      this.tactileMat.color.setHex(c.sidewalkPattern === 'tactile-accent' ? 0xebdba0 : 0xd5ccb4);
+      this.tactileWarnMat.color.copy(this.tactileMat.color);
 
       if (!this.curbTexSet) {
         this.curbTexSet = buildCurbTextures(this.anisotropy);
+        this.applyRoadLengthRepeat(this.curbTexSet.albedo);
+        this.applyRoadLengthRepeat(this.curbTexSet.normal);
+        this.applyRoadLengthRepeat(this.curbTexSet.roughness);
         this.curbMat.map = this.curbTexSet.albedo;
         this.curbMat.normalMap = this.curbTexSet.normal;
-        this.curbMat.normalScale.set(0.7, 0.7);
+        this.curbMat.roughnessMap = this.curbTexSet.roughness;
+        this.curbMat.normalScale.set(0.95, 0.95);
         this.curbMat.needsUpdate = true;
       }
     }
@@ -1235,6 +1521,9 @@ export class RoadDisplayEngine {
       this.prevGrateKey = grateKey;
       this.grateTexSet?.dispose();
       this.grateTexSet = buildGrateTexture(c.gutterRust, this.anisotropy);
+      this.applyRoadLengthRepeat(this.grateTexSet.albedo);
+      this.applyRoadLengthRepeat(this.grateTexSet.roughness);
+      this.applyRoadLengthRepeat(this.grateTexSet.normal);
       this.grateMat.map = this.grateTexSet.albedo;
       this.grateMat.roughnessMap = this.grateTexSet.roughness;
       this.grateMat.normalMap = this.grateTexSet.normal;
@@ -1252,19 +1541,33 @@ export class RoadDisplayEngine {
       c.treesEnabled,
       c.season,
       c.treeScale.toFixed(2),
+      c.treeOffset.toFixed(2),
+      c.treeSpacing.toFixed(2),
       c.plantersEnabled,
       c.flowerPalette,
       c.planterStyle,
       c.planterScale.toFixed(2),
+      c.planterOffset.toFixed(2),
+      c.planterSpacing.toFixed(2),
+      c.streetLightOffsetX.toFixed(2),
+      c.streetLightSpacing.toFixed(2),
       c.polesEnabled,
       c.wiresEnabled,
       c.poleScale.toFixed(2),
       c.cubicleEnabled,
       c.cubicleScale.toFixed(2),
+      c.crosswalkEnabled,
+      c.crosswalkWidth.toFixed(2),
+      c.crosswalkLoopMeters,
+      c.crosswalkStopGap.toFixed(2),
       c.guardrailEnabled,
       c.guardrailHeight.toFixed(2),
       c.guardrailOffset.toFixed(2),
       c.guardrailColor,
+      c.sidewalkWidthScale.toFixed(2),
+      c.tactileBlockEnabled,
+      c.tactileTileSize.toFixed(3),
+      c.renderMarginScale.toFixed(2),
       c.propScale.toFixed(2),
       c.snowAmount.toFixed(1),
       c.wetnessOverride.toFixed(1),
@@ -1289,11 +1592,47 @@ export class RoadDisplayEngine {
     this.asphaltUniforms.uGuideCenterZ.value = forwardLaneCenterZ;
     this.asphaltUniforms.uTrackHalfW.value = c.guideWidth * c.guideScaleMult * 0.36;
 
-    // Sidewalk tint under snow/wet
-    this.sidewalkMat.color.setHex(c.snowAmount > 0.45 ? 0xe7edf3 : wetness > 0.4 ? 0xb4bcc4 : 0xffffff);
-    this.sidewalkMat.roughness = THREE.MathUtils.lerp(0.86, 0.36, wetness * 0.7);
-    this.curbMat.color.setHex(c.snowAmount > 0.45 ? 0xdbe3eb : wetness > 0.4 ? 0x9aa2a8 : 0xffffff);
-    this.curbMat.roughness = THREE.MathUtils.lerp(0.86, 0.45, wetness * 0.65);
+    // Ensure guide strip UV repeat matches exact 1:1 square world dimensions (tileX === tileZ === tacSize)
+    if (this.tactileTexSet) {
+      const tacRepeatX = ROAD_LENGTH / tacSize;
+      for (const tex of [
+        this.tactileTexSet.albedo,
+        this.tactileTexSet.normal,
+        this.tactileTexSet.roughness,
+      ]) {
+        if (Math.abs(tex.repeat.x - tacRepeatX) > 0.001 || tex.repeat.y !== 1) {
+          tex.repeat.set(tacRepeatX, 1);
+          tex.needsUpdate = true;
+        }
+      }
+    }
+
+    // Balanced grime / wetness / snow compositing across sidewalk, curb & tactile blocks (no sunlit whiteout)
+    // Modulate albedo gently by masterBrightness so 0.00 goes truly pitch-black when streetlights are off
+    const mb = THREE.MathUtils.clamp(c.masterBrightness, 0, 2.0);
+    const hasActiveSl = c.nightStreetLights && c.streetLightIntensity > 0.001;
+    const albedoMul =
+      mb <= 0 && !hasActiveSl ? 0.0 : THREE.MathUtils.lerp(hasActiveSl ? 0.85 : 0.0, 1.0, Math.min(mb, 1));
+    const snowTint = c.snowAmount > 0.35;
+    this.sidewalkMat.color
+      .setHex(snowTint ? 0xdde5ed : wetness > 0.35 ? 0xaab2ba : 0xffffff)
+      .multiplyScalar(albedoMul);
+    this.sidewalkMat.roughness = THREE.MathUtils.lerp(0.98, 0.44, wetness * 0.72);
+    this.curbMat.color
+      .setHex(snowTint ? 0xd2dae2 : wetness > 0.35 ? 0x90989e : 0xffffff)
+      .multiplyScalar(albedoMul);
+    this.curbMat.roughness = THREE.MathUtils.lerp(0.98, 0.52, wetness * 0.68);
+    this.tactileMat.roughness = THREE.MathUtils.lerp(0.96, 0.42, wetness * 0.7);
+    if (snowTint) {
+      this.tactileMat.color.setHex(0xc8c4b4);
+    } else if (wetness > 0.35) {
+      this.tactileMat.color.setHex(c.sidewalkPattern === 'tactile-accent' ? 0xbcae7a : 0xa59b82);
+    } else {
+      this.tactileMat.color.setHex(c.sidewalkPattern === 'tactile-accent' ? 0xebdba0 : 0xd5ccb4);
+    }
+    this.tactileMat.color.multiplyScalar(albedoMul);
+    this.tactileWarnMat.roughness = this.tactileMat.roughness;
+    this.tactileWarnMat.color.copy(this.tactileMat.color);
   }
 
   private clearSignalsAndProps(): void {
@@ -1308,11 +1647,25 @@ export class RoadDisplayEngine {
 
     this.staticObstacleAABBs = [];
     this.tileObstacleAABBs = [];
+    this.treeObstacleAABBs = [];
+    this.planterObstacleAABBs = [];
+    this.treeRingItems = [];
+    this.planterRingItems = [];
+    this.propTileGroups = [];
+    this.crosswalkCloneMeshes = [];
 
+    while (this.crosswalkClonesGroup.children.length > 0) this.crosswalkClonesGroup.remove(this.crosswalkClonesGroup.children[0]);
     while (this.curbRampGroup.children.length > 0) this.curbRampGroup.remove(this.curbRampGroup.children[0]);
     while (this.guardrailGroup.children.length > 0) this.guardrailGroup.remove(this.guardrailGroup.children[0]);
+    while (this.streetLightGroup.children.length > 0) this.streetLightGroup.remove(this.streetLightGroup.children[0]);
+    for (const spot of this.streetLightSpots) {
+      this.streetLightGroup.add(spot);
+      this.streetLightGroup.add(spot.target);
+    }
     while (this.signalGroup.children.length > 0) this.signalGroup.remove(this.signalGroup.children[0]);
     while (this.propTilesGroup.children.length > 0) this.propTilesGroup.remove(this.propTilesGroup.children[0]);
+    while (this.treeRingGroup.children.length > 0) this.treeRingGroup.remove(this.treeRingGroup.children[0]);
+    while (this.planterRingGroup.children.length > 0) this.planterRingGroup.remove(this.planterRingGroup.children[0]);
   }
 
   private rebuildSignalsAndProps(
@@ -1355,17 +1708,45 @@ export class RoadDisplayEngine {
     );
     this.soilTex?.dispose();
     this.soilTex = buildSoilTexture(wetness, c.snowAmount, this.anisotropy);
+    this.guardrailTexSet?.dispose();
+    this.guardrailTexSet = buildGuardrailTexture(c.guardrailColor, wetness, this.anisotropy);
     const propTex = this.getPropTextures();
 
-    // 0. Barrier-free rounded curb drop aprons flanking crosswalk (in intersectionGroup local X = 0)
+    // 0. Unified multi-slot periodic intersection anchors (crosswalk + curb ramps + guardrail openings + traffic signals)
+    //    Wrapping swaps pixel-identical twin anchors far outside the viewport — ZERO pop-in at any zoom/pan/tilt!
+    const cwLayout = this.getCrosswalkLayout();
+    const poleX = Math.max(2.45, cwLayout.cwHalfW + 0.85);
+    const loopMeters = this.getIntersectionLoopMeters();
+    const anchorSlots = this.getIntersectionAnchorSlots(loopMeters);
+    const guardHalfSpan = Math.round(120 * Math.max(1, c.renderMarginScale));
+    const maxSlotAbs = Math.max(...anchorSlots.map((k) => Math.abs(k)));
+    const outerRailHalf = Math.max(guardHalfSpan, maxSlotAbs * loopMeters + Math.round(loopMeters * 0.55));
+    const roadW = roadHalfW * 2;
+
+    if (c.crosswalkEnabled || c.stopLineEnabled) {
+      // Twin crosswalk/stop-line meshes for non-primary slots (share identical geometry & material)
+      for (const slotIdx of anchorSlots) {
+        if (slotIdx === 0) continue;
+        const cloneCw = new THREE.Mesh(this.crosswalkMesh.geometry, this.crosswalkMat);
+        cloneCw.position.set(slotIdx * loopMeters, 0.018, 0);
+        cloneCw.scale.set(cwLayout.planeW, 1, roadW);
+        cloneCw.receiveShadow = true;
+        cloneCw.frustumCulled = false;
+        this.crosswalkClonesGroup.add(cloneCw);
+        this.crosswalkCloneMeshes.push(cloneCw);
+      }
+    }
+
     if (c.crosswalkEnabled) {
+      // Barrier-free rounded curb drop aprons flanking EVERY periodic crosswalk anchor
       const rampMat = new THREE.MeshStandardMaterial({
         color: c.snowAmount > 0.45 ? 0xd8e0e8 : wetness > 0.4 ? 0x6f757b : 0x8e949a,
         roughness: THREE.MathUtils.lerp(0.88, 0.44, wetness),
         metalness: 0.03,
         envMapIntensity: 0.4,
       });
-      const rampGeo = new THREE.BoxGeometry(3.4, 0.055, 0.36);
+      const apronW = Math.max(2.4, cwLayout.cwW + 0.5);
+      const rampGeo = new THREE.BoxGeometry(apronW, 0.055, 0.36);
       const wingGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.16, 12, 1, false, 0, Math.PI * 0.5);
       this.propDisposers.push(() => {
         rampMat.dispose();
@@ -1373,41 +1754,108 @@ export class RoadDisplayEngine {
         wingGeo.dispose();
       });
 
-      for (const side of [-1, 1] as const) {
-        const apron = new THREE.Mesh(rampGeo, rampMat);
-        apron.position.set(0, 0.028, side * (roadHalfW + 0.16));
-        apron.receiveShadow = true;
-        this.curbRampGroup.add(apron);
+      for (const slotIdx of anchorSlots) {
+        const anchorX = slotIdx * loopMeters;
+        for (const side of [-1, 1] as const) {
+          const apron = new THREE.Mesh(rampGeo, rampMat);
+          apron.position.set(anchorX, 0.028, side * (roadHalfW + 0.16));
+          apron.receiveShadow = true;
+          apron.frustumCulled = false;
+          this.curbRampGroup.add(apron);
 
-        for (const end of [-1, 1] as const) {
-          const wing = new THREE.Mesh(wingGeo, rampMat);
-          wing.position.set(end * 1.78, 0.08, side * (roadHalfW + 0.12));
-          wing.rotation.y =
-            side > 0
-              ? end > 0
-                ? -Math.PI * 0.5
-                : Math.PI
-              : end > 0
-                ? 0
-                : Math.PI * 0.5;
-          wing.castShadow = true;
-          wing.receiveShadow = true;
-          this.curbRampGroup.add(wing);
+          for (const end of [-1, 1] as const) {
+            const wing = new THREE.Mesh(wingGeo, rampMat);
+            wing.position.set(anchorX + end * (apronW * 0.5 + 0.08), 0.08, side * (roadHalfW + 0.12));
+            wing.rotation.y =
+              side > 0
+                ? end > 0
+                  ? -Math.PI * 0.5
+                  : Math.PI
+                : end > 0
+                  ? 0
+                  : Math.PI * 0.5;
+            wing.castShadow = true;
+            wing.receiveShadow = true;
+            wing.frustumCulled = false;
+            this.curbRampGroup.add(wing);
+          }
+        }
+      }
+
+      // Exact 1:1 square warning tactile blocks (警告ブロック・点状突起) aligned at every crosswalk curb mouth
+      if (c.tactileBlockEnabled && this.tactileWarnTexSet) {
+        const tacSize = THREE.MathUtils.clamp(c.tactileTileSize * guideFactor, 0.16, 1.2);
+        const warnCols = Math.max(2, Math.round(cwLayout.cwW / tacSize));
+        const warnSpanX = warnCols * tacSize;
+        for (const tex of [
+          this.tactileWarnTexSet.albedo,
+          this.tactileWarnTexSet.normal,
+          this.tactileWarnTexSet.roughness,
+        ]) {
+          tex.repeat.set(warnCols, 1);
+          tex.needsUpdate = true;
+        }
+        const warnGeo = new THREE.PlaneGeometry(warnSpanX, tacSize);
+        warnGeo.rotateX(-Math.PI / 2);
+        const warnShadowGeo = new THREE.PlaneGeometry(warnSpanX + 0.05, tacSize + 0.05);
+        warnShadowGeo.rotateX(-Math.PI / 2);
+        const warnShadowMat = new THREE.MeshBasicMaterial({
+          color: 0x161410,
+          transparent: true,
+          opacity: 0.24,
+          depthWrite: false,
+        });
+        this.propDisposers.push(() => {
+          warnGeo.dispose();
+          warnShadowGeo.dispose();
+          warnShadowMat.dispose();
+        });
+        const warnZ = roadHalfW + 0.36 + tacSize * 0.5;
+        for (const slotIdx of anchorSlots) {
+          const anchorX = slotIdx * loopMeters;
+          for (const side of [-1, 1] as const) {
+            const wShadow = new THREE.Mesh(warnShadowGeo, warnShadowMat);
+            wShadow.position.set(anchorX, 0.1455, side * warnZ);
+            wShadow.frustumCulled = false;
+            this.curbRampGroup.add(wShadow);
+
+            const warnPad = new THREE.Mesh(warnGeo, this.tactileWarnMat);
+            warnPad.position.set(anchorX, 0.1485, side * warnZ);
+            warnPad.receiveShadow = true;
+            warnPad.frustumCulled = false;
+            this.curbRampGroup.add(warnPad);
+          }
         }
       }
     }
 
-    // 0b. Crosswalk-synced 3D corrugated steel guardrails (break cleanly at crosswalk opening ±3.0m)
+    // 0b. Crosswalk-synced 3D corrugated steel guardrails with exact openings at EVERY periodic intersection anchor
     if (c.guardrailEnabled) {
       const railZ = roadHalfW + 0.2 + c.guardrailOffset;
-      const openingHalf = c.crosswalkEnabled ? 3.0 : 0.0;
-      const spans: Array<{ centerX: number; length: number }> =
-        openingHalf > 0
-          ? [
-              { centerX: -32, length: 58 }, // [-61, -3.0]
-              { centerX: 32, length: 58 },  // [+3.0, +61]
-            ]
-          : [{ centerX: 0, length: 128 }];
+      const openingHalf = c.crosswalkEnabled ? Math.min(28, cwLayout.cwHalfW + 1.15) : 0.0;
+      const spans: Array<{ centerX: number; length: number }> = [];
+
+      if (openingHalf > 0) {
+        const firstStart = -outerRailHalf;
+        const firstEnd = anchorSlots[0] * loopMeters - openingHalf;
+        if (firstEnd - firstStart > 1.0) {
+          spans.push({ centerX: (firstStart + firstEnd) * 0.5, length: firstEnd - firstStart });
+        }
+        for (let i = 0; i < anchorSlots.length - 1; i++) {
+          const aEnd = anchorSlots[i] * loopMeters + openingHalf;
+          const bStart = anchorSlots[i + 1] * loopMeters - openingHalf;
+          if (bStart - aEnd > 1.0) {
+            spans.push({ centerX: (aEnd + bStart) * 0.5, length: bStart - aEnd });
+          }
+        }
+        const lastStart = anchorSlots[anchorSlots.length - 1] * loopMeters + openingHalf;
+        const lastEnd = outerRailHalf;
+        if (lastEnd - lastStart > 1.0) {
+          spans.push({ centerX: (lastStart + lastEnd) * 0.5, length: lastEnd - lastStart });
+        }
+      } else {
+        spans.push({ centerX: 0, length: outerRailHalf * 2 });
+      }
 
       for (const side of [-1, 1] as const) {
         for (const span of spans) {
@@ -1422,107 +1870,127 @@ export class RoadDisplayEngine {
           );
           run.group.position.set(span.centerX, 0.14, side * railZ);
           run.group.rotation.y = side > 0 ? 0 : Math.PI;
+          this.disableFrustumCulling(run.group);
           this.guardrailGroup.add(run.group);
           this.propDisposers.push(run.dispose);
         }
       }
     }
 
-    // 1. Vehicle Traffic Signals flanking crosswalk outside clear pedestrian walkway
+    // 1. Vehicle & Pedestrian Traffic Signals anchored identically on EVERY periodic intersection slot
+    //    (frustumCulled disabled across pole, arm, housing, visor, lenses, and glow sprites so nothing pops piecemeal!)
     const sigScale = c.trafficLightScale * guideFactor * 0.9;
     const armReach = Math.min(3.45, Math.max(1.85, roadHalfW * 0.52 + Math.abs(forwardLaneCenterZ) * 0.12));
     const polePosZ = roadHalfW + 0.42;
-
-    const vSigMain = createVehicleTrafficLightRig(this.glowTex, armReach, 4.9, this.signalLensTextures, propTex);
-    vSigMain.group.scale.setScalar(sigScale);
-    vSigMain.group.position.set(-2.45, 0.14, polePosZ);
-    this.signalGroup.add(vSigMain.group);
-    this.vehicleSignals.push(vSigMain);
-    this.staticObstacleAABBs.push({
-      minX: -2.45 - 0.36 * sigScale,
-      maxX: -2.45 + 0.36 * sigScale,
-      minZ: polePosZ - 0.36 * sigScale,
-      maxZ: polePosZ + 0.36 * sigScale,
-    });
-
-    // Mount south pedestrian signal directly onto the main vehicle signal's steel column (never floating in crosswalk!)
-    if (c.crosswalkEnabled) {
-      const pSigSouth = createPedestrianSignalRig(this.glowTex, 2.75, propTex, true);
-      pSigSouth.group.position.set(0, 0, -0.22);
-      pSigSouth.group.rotation.y = Math.PI; // faces -Z across crosswalk
-      vSigMain.group.add(pSigSouth.group);
-      this.pedSignals.push(pSigSouth);
-    }
-
-    // Opposite-side signal for two-way roads (with mounted north pedestrian signal)
     const isOneWay = getLaneGeometry(c.laneConfig).isOneWay;
-    if (!isOneWay) {
-      const vSigOpp = createVehicleTrafficLightRig(this.glowTex, armReach * 0.88, 4.9, this.signalLensTextures, propTex);
-      vSigOpp.group.scale.setScalar(sigScale);
-      vSigOpp.group.rotation.y = Math.PI;
-      vSigOpp.group.position.set(2.45, 0.14, -polePosZ);
-      this.signalGroup.add(vSigOpp.group);
-      this.vehicleSignals.push(vSigOpp);
-      this.staticObstacleAABBs.push({
-        minX: 2.45 - 0.36 * sigScale,
-        maxX: 2.45 + 0.36 * sigScale,
-        minZ: -polePosZ - 0.36 * sigScale,
-        maxZ: -polePosZ + 0.36 * sigScale,
-      });
+
+    for (const slotIdx of anchorSlots) {
+      const anchorX = slotIdx * loopMeters;
+      const vSigMain = createVehicleTrafficLightRig(this.glowTex, armReach, 4.9, this.signalLensTextures, propTex);
+      vSigMain.group.scale.setScalar(sigScale);
+      vSigMain.group.position.set(anchorX - poleX, 0.14, polePosZ);
+      this.disableFrustumCulling(vSigMain.group);
+      this.signalGroup.add(vSigMain.group);
+      this.vehicleSignals.push(vSigMain);
+      if (slotIdx === 0) {
+        this.staticObstacleAABBs.push({
+          minX: -poleX - 0.36 * sigScale,
+          maxX: -poleX + 0.36 * sigScale,
+          minZ: polePosZ - 0.36 * sigScale,
+          maxZ: polePosZ + 0.36 * sigScale,
+        });
+      }
 
       if (c.crosswalkEnabled) {
-        const pSigNorth = createPedestrianSignalRig(this.glowTex, 2.75, propTex, true);
-        pSigNorth.group.position.set(0, 0, -0.22);
-        pSigNorth.group.rotation.y = Math.PI; // parent rotated PI -> faces +Z world across crosswalk
-        vSigOpp.group.add(pSigNorth.group);
-        this.pedSignals.push(pSigNorth);
+        const pSigSouth = createPedestrianSignalRig(this.glowTex, 2.75, propTex, true);
+        pSigSouth.group.position.set(0, 0, -0.22);
+        pSigSouth.group.rotation.y = Math.PI; // faces -Z across crosswalk
+        this.disableFrustumCulling(pSigSouth.group);
+        vSigMain.group.add(pSigSouth.group);
+        this.pedSignals.push(pSigSouth);
       }
-    } else if (c.crosswalkEnabled) {
-      // One-way road fallback: compact pole well outside crosswalk entrance flank
-      const pSigNorth = createPedestrianSignalRig(this.glowTex, 2.75, propTex, false);
-      pSigNorth.group.scale.setScalar(sigScale);
-      pSigNorth.group.position.set(2.45, 0.14, -polePosZ);
-      pSigNorth.group.rotation.y = 0; // faces +Z across crosswalk
-      this.signalGroup.add(pSigNorth.group);
-      this.pedSignals.push(pSigNorth);
-      this.staticObstacleAABBs.push({
-        minX: 2.45 - 0.28 * sigScale,
-        maxX: 2.45 + 0.28 * sigScale,
-        minZ: -polePosZ - 0.28 * sigScale,
-        maxZ: -polePosZ + 0.28 * sigScale,
-      });
+
+      if (!isOneWay) {
+        const vSigOpp = createVehicleTrafficLightRig(this.glowTex, armReach * 0.88, 4.9, this.signalLensTextures, propTex);
+        vSigOpp.group.scale.setScalar(sigScale);
+        vSigOpp.group.rotation.y = Math.PI;
+        vSigOpp.group.position.set(anchorX + poleX, 0.14, -polePosZ);
+        this.disableFrustumCulling(vSigOpp.group);
+        this.signalGroup.add(vSigOpp.group);
+        this.vehicleSignals.push(vSigOpp);
+        if (slotIdx === 0) {
+          this.staticObstacleAABBs.push({
+            minX: poleX - 0.36 * sigScale,
+            maxX: poleX + 0.36 * sigScale,
+            minZ: -polePosZ - 0.36 * sigScale,
+            maxZ: -polePosZ + 0.36 * sigScale,
+          });
+        }
+
+        if (c.crosswalkEnabled) {
+          const pSigNorth = createPedestrianSignalRig(this.glowTex, 2.75, propTex, true);
+          pSigNorth.group.position.set(0, 0, -0.22);
+          pSigNorth.group.rotation.y = Math.PI; // parent rotated PI -> faces +Z world across crosswalk
+          this.disableFrustumCulling(pSigNorth.group);
+          vSigOpp.group.add(pSigNorth.group);
+          this.pedSignals.push(pSigNorth);
+        }
+      } else if (c.crosswalkEnabled) {
+        const pSigNorth = createPedestrianSignalRig(this.glowTex, 2.75, propTex, false);
+        pSigNorth.group.scale.setScalar(sigScale);
+        pSigNorth.group.position.set(anchorX + poleX, 0.14, -polePosZ);
+        pSigNorth.group.rotation.y = 0; // faces +Z across crosswalk
+        this.disableFrustumCulling(pSigNorth.group);
+        this.signalGroup.add(pSigNorth.group);
+        this.pedSignals.push(pSigNorth);
+        if (slotIdx === 0) {
+          this.staticObstacleAABBs.push({
+            minX: poleX - 0.28 * sigScale,
+            maxX: poleX + 0.28 * sigScale,
+            minZ: -polePosZ - 0.28 * sigScale,
+            maxZ: -polePosZ + 0.28 * sigScale,
+          });
+        }
+      }
     }
 
-    // 3. Build 4 identical periodic prop tiles keeping pedestrian walkway (roadHalfW+0.55 .. roadHalfW+2.55) 100% CLEAR!
+    // 3. Build 7 periodic prop tiles (252m ring buffer) with widened sidewalk & curb-offset planters
     const poleXs = [-9, 9];
     const poleZ = -(roadHalfW + sidewalkW - 0.5);
     const planterEffScale = c.planterScale * pScale;
-    const planterZ = Math.max(roadHalfW + 2.95 + 0.42 * Math.min(2.2, planterEffScale), roadHalfW + 3.05);
-    const treeZ = Math.max(roadHalfW + 3.6, roadHalfW + sidewalkW - 0.92);
+    const planterHalfZ = 0.44 * planterEffScale;
+    const guardClearFromCurb = Math.max(1.38, 0.96 + Math.max(0, c.guardrailOffset));
+    const minPlanterFromCurb = Math.max(
+      guardClearFromCurb + 0.95,
+      2.2 + c.planterOffset * Math.max(0.85, guideFactor * 0.92),
+    );
+    const planterMaxZ = Math.max(roadHalfW + guardClearFromCurb + planterHalfZ, roadHalfW + sidewalkW - 0.5 - planterHalfZ);
+    const planterZ = Math.min(roadHalfW + minPlanterFromCurb + planterHalfZ * 0.72, planterMaxZ);
+
+    const treeEffBase = c.treeScale * pScale;
+    const treeHalfZ = 0.72 * treeEffBase;
+    const minTreeFromCurb = Math.max(
+      guardClearFromCurb + 1.05,
+      2.65 + c.treeOffset * Math.max(0.85, guideFactor * 0.92),
+    );
+    const treeMaxZ = Math.max(roadHalfW + guardClearFromCurb + treeHalfZ, roadHalfW + sidewalkW - 0.65);
+    const treeZ = Math.min(roadHalfW + minTreeFromCurb + treeHalfZ * 0.45, treeMaxZ);
+
+    let walkwayOuterLimit = roadHalfW + sidewalkW - 0.55;
+    if (c.plantersEnabled) {
+      walkwayOuterLimit = Math.min(walkwayOuterLimit, planterZ - planterHalfZ);
+    }
+    if (c.treesEnabled) {
+      walkwayOuterLimit = Math.min(walkwayOuterLimit, treeZ - treeHalfZ * 0.85);
+    }
+    this.currentPlanterInnerEdgeZ = Math.max(roadHalfW + Math.max(1.45, guardClearFromCurb + 0.15), walkwayOuterLimit);
     const cubEffScale = c.cubicleScale * pScale;
     const cubZ = -(roadHalfW + sidewalkW - 0.85 - Math.min(0.6, cubEffScale * 0.2));
 
-    // Record periodic obstacle AABBs once (in single tile coords; wrapped in updatePedestrians)
+    // Record periodic obstacle AABBs for poles & cubicles (36m tile span; wrapped in updatePedestrians)
     const addTileObstacle = (cx: number, cz: number, halfX: number, halfZ: number) => {
       this.tileObstacleAABBs.push({ minX: cx - halfX, maxX: cx + halfX, minZ: cz - halfZ, maxZ: cz + halfZ });
     };
-    const treeXs = [-14, -2, 10];
-    const planterXs = [-10, 2, 14];
-    if (c.treesEnabled) {
-      treeXs.forEach((x, idx) => {
-        for (const side of [-1, 1] as const) {
-          const ts = c.treeScale * pScale * (0.93 + (idx % 2) * 0.1);
-          addTileObstacle(x + (side < 0 ? 3.2 : 0), side * treeZ, 0.72 * ts, 0.72 * ts);
-        }
-      });
-    }
-    if (c.plantersEnabled) {
-      planterXs.forEach((x) => {
-        for (const side of [-1, 1] as const) {
-          addTileObstacle(x + (side < 0 ? -1.4 : 0), side * planterZ, 1.06 * planterEffScale, 0.44 * planterEffScale);
-        }
-      });
-    }
     if (c.polesEnabled) {
       const s = c.poleScale * pScale;
       poleXs.forEach((px) => addTileObstacle(px, poleZ, 0.28 * s, 0.28 * s));
@@ -1531,56 +1999,13 @@ export class RoadDisplayEngine {
       addTileObstacle(4.5, cubZ, 0.86 * cubEffScale, 0.56 * cubEffScale);
     }
 
-    PROP_TILE_OFFSETS.forEach((tileX, tileIdx) => {
+    PROP_TILE_OFFSETS.forEach((tileX) => {
       const tile = new THREE.Group();
       tile.position.x = tileX;
       this.propTilesGroup.add(tile);
+      this.propTileGroups.push(tile);
 
-      // Street trees placed along outer sidewalk strip (never invading pedestrian walkway!)
-      if (c.treesEnabled) {
-        treeXs.forEach((x, idx) => {
-          for (const side of [-1, 1] as const) {
-            const tree = createStreetTree(
-              c.season,
-              c.snowAmount,
-              1000 + tileIdx * 100 + idx * 31 + (side > 0 ? 7 : 0),
-              {
-                bark: this.barkTexSet,
-                foliageCard: this.foliageCardTex || undefined,
-                winterCard: this.winterCardTex || undefined,
-                glowTex: this.glowTex,
-              },
-            );
-            tree.group.scale.setScalar(c.treeScale * pScale * (0.93 + ((idx + tileIdx) % 2) * 0.1));
-            tree.group.position.set(x + (side < 0 ? 3.2 : 0), 0.14, side * treeZ);
-            tile.add(tree.group);
-            this.propDisposers.push(tree.dispose);
-          }
-        });
-      }
-
-      // Planters / Flowerbeds placed cleanly along outer sidewalk strip with rich textured non-whiteout frames
-      if (c.plantersEnabled) {
-        planterXs.forEach((x, idx) => {
-          for (const side of [-1, 1] as const) {
-            const planter = createPlanter(
-              c.flowerPalette,
-              c.snowAmount,
-              wetness,
-              2200 + tileIdx * 70 + idx * 17 + (side > 0 ? 3 : 0),
-              this.glowTex,
-              this.planterCardTex || undefined,
-              propTex,
-            );
-            planter.group.scale.setScalar(planterEffScale);
-            planter.group.position.set(x + (side < 0 ? -1.4 : 0), 0.14, side * planterZ);
-            tile.add(planter.group);
-            this.propDisposers.push(planter.dispose);
-          }
-        });
-      }
-
-      // Utility poles & seamless sagging catenary overhead wires spanning entire tile
+      // Utility poles & seamless sagging catenary overhead wires spanning entire tile (fully omitted when polesEnabled=false)
       if (c.polesEnabled) {
         const s = c.poleScale * pScale;
         let wireY = 7.72 * s;
@@ -1621,23 +2046,242 @@ export class RoadDisplayEngine {
         tile.add(cub.group);
         this.propDisposers.push(cub.dispose);
       }
-
-      // Streetlights evenly spaced right at curb lip (clear of walkway)
-      for (const sx of [-15, 3]) {
-        const sl = createStreetLight(c.nightStreetLights, this.glowTex, propTex);
-        sl.group.scale.setScalar(pScale);
-        sl.group.position.set(sx, 0.14, roadHalfW + 0.34);
-        tile.add(sl.group);
-        this.streetLights.push(sl);
-      }
     });
 
+    // 3b. Independent seamless periodic ring buffer for street trees (supports continuous treeSpacing slider)
+    const minRingSpan = PROP_TILE_LEN * PROP_TILE_OFFSETS.length; // 252m
+    const effTreeSpacing = THREE.MathUtils.clamp(c.treeSpacing * guideFactor, 5.0, 48.0);
+    const treeCount = Math.max(8, Math.round(minRingSpan / effTreeSpacing));
+    this.treeTotalSpan = treeCount * effTreeSpacing;
+    const treeStaggerNorth = effTreeSpacing * 0.32;
+    if (c.treesEnabled) {
+      for (let i = 0; i < treeCount; i++) {
+        const baseX = (i - treeCount * 0.5) * effTreeSpacing + effTreeSpacing * 0.5;
+        const slot = new THREE.Group();
+        slot.position.x = baseX;
+        for (const side of [-1, 1] as const) {
+          const localX = side < 0 ? treeStaggerNorth : 0;
+          const ts = c.treeScale * pScale * (0.93 + ((i + (side > 0 ? 0 : 1)) % 2) * 0.1);
+          const tree = createStreetTree(
+            c.season,
+            c.snowAmount,
+            1000 + i * 31 + (side > 0 ? 7 : 0),
+            {
+              bark: this.barkTexSet,
+              foliageCard: this.foliageCardTex || undefined,
+              winterCard: this.winterCardTex || undefined,
+              glowTex: this.glowTex,
+            },
+          );
+          tree.group.scale.setScalar(ts);
+          tree.group.position.set(localX, 0.14, side * treeZ);
+          this.disableFrustumCulling(tree.group);
+          slot.add(tree.group);
+          this.propDisposers.push(tree.dispose);
+
+          const ox = baseX + localX;
+          this.treeObstacleAABBs.push({
+            minX: ox - 0.72 * ts,
+            maxX: ox + 0.72 * ts,
+            minZ: side * treeZ - 0.72 * ts,
+            maxZ: side * treeZ + 0.72 * ts,
+          });
+        }
+        this.treeRingGroup.add(slot);
+        this.treeRingItems.push({ group: slot, baseX });
+      }
+    }
+
+    // 3c. Independent seamless periodic ring buffer for planters / flowerbeds (supports continuous planterSpacing slider)
+    const effPlanterSpacing = THREE.MathUtils.clamp(c.planterSpacing * guideFactor, 2.8, 36.0);
+    const planterCount = Math.max(10, Math.round(minRingSpan / effPlanterSpacing));
+    this.planterTotalSpan = planterCount * effPlanterSpacing;
+    const planterStaggerNorth = -effPlanterSpacing * 0.22;
+    if (c.plantersEnabled) {
+      for (let i = 0; i < planterCount; i++) {
+        const baseX = (i - planterCount * 0.5) * effPlanterSpacing + effPlanterSpacing * 0.5;
+        const slot = new THREE.Group();
+        slot.position.x = baseX;
+        for (const side of [-1, 1] as const) {
+          const localX = side < 0 ? planterStaggerNorth : 0;
+          const planter = createPlanter(
+            c.flowerPalette,
+            c.snowAmount,
+            wetness,
+            2200 + i * 17 + (side > 0 ? 3 : 0),
+            this.glowTex,
+            this.planterCardTex || undefined,
+            propTex,
+          );
+          planter.group.scale.setScalar(planterEffScale);
+          planter.group.position.set(localX, 0.14, side * planterZ);
+          this.disableFrustumCulling(planter.group);
+          slot.add(planter.group);
+          this.propDisposers.push(planter.dispose);
+
+          const ox = baseX + localX;
+          this.planterObstacleAABBs.push({
+            minX: ox - 1.06 * planterEffScale,
+            maxX: ox + 1.06 * planterEffScale,
+            minZ: side * planterZ - planterHalfZ,
+            maxZ: side * planterZ + planterHalfZ,
+          });
+        }
+        this.planterRingGroup.add(slot);
+        this.planterRingItems.push({ group: slot, baseX });
+      }
+    }
+
+    // 4. Streetlights locked identically to each intersection anchor slot so they NEVER cross into
+    //    any crosswalk, stop line, curb ramp apron, or traffic signal pole.
+    const slSpacing = THREE.MathUtils.clamp(c.streetLightSpacing, 8, 36);
+    const slShift = THREE.MathUtils.clamp(c.streetLightOffsetX, -12, 12);
+    const exclMinX = c.crosswalkEnabled ? -(cwLayout.cwHalfW + 2.8) : -9999;
+    const exclMaxX = c.crosswalkEnabled
+      ? cwLayout.cwHalfW + (c.stopLineEnabled ? cwLayout.stopGap + cwLayout.stopLineThick : 0) + 2.2
+      : -9999;
+
+    const localLightXs: number[] = [];
+    const maxSteps = Math.ceil(loopMeters / slSpacing) + 2;
+    for (let k = -maxSteps; k <= maxSteps; k++) {
+      const lx = slShift + k * slSpacing;
+      if (lx < -loopMeters * 0.5 || lx >= loopMeters * 0.5) continue;
+      if (c.crosswalkEnabled && lx > exclMinX && lx < exclMaxX) continue;
+      if (Math.abs(lx + poleX) < 1.35 || Math.abs(lx - poleX) < 1.35) continue;
+      localLightXs.push(lx);
+    }
+
+    const slZ = roadHalfW + Math.max(0.36, 0.28 + c.guardrailOffset * 0.5);
+    for (const slotIdx of anchorSlots) {
+      const anchorX = slotIdx * loopMeters;
+      for (const lx of localLightXs) {
+        const worldLocalX = anchorX + lx;
+        if (Math.abs(worldLocalX) > outerRailHalf) continue;
+        const sl = createStreetLight(c.nightStreetLights, this.glowTex, propTex);
+        sl.group.scale.setScalar(pScale);
+        sl.group.position.set(worldLocalX, 0.14, slZ);
+        this.disableFrustumCulling(sl.group);
+        this.streetLightGroup.add(sl.group);
+        this.streetLights.push(sl);
+        if (Math.abs(worldLocalX) <= 68) {
+          this.staticObstacleAABBs.push({
+            minX: worldLocalX - 0.22 * pScale,
+            maxX: worldLocalX + 0.22 * pScale,
+            minZ: slZ - 0.22 * pScale,
+            maxZ: slZ + 0.22 * pScale,
+          });
+        }
+      }
+    }
+
+    this.updatePropTilePositions();
+    this.updateLightingProps();
     this.updateSignalVisuals();
     this.updateSignalTilt();
   }
 
+  /**
+   * Moves each periodic ring group (poles/cubicles, trees, planters) continuously along its
+   * own wide ring buffer (±126m+) so every instance keeps its fixed seed & shape while visible
+   * and wraps completely outside the camera frustum & fog horizon.
+   */
+  private updatePropTilePositions(): void {
+    const totalSpan = PROP_TILE_LEN * PROP_TILE_OFFSETS.length;
+    this.propTilesGroup.position.x = 0;
+    for (let i = 0; i < this.propTileGroups.length; i++) {
+      const raw = PROP_TILE_OFFSETS[i] + this.scrollOffset;
+      const wrapped =
+        (((raw + totalSpan * 0.5) % totalSpan) + totalSpan) % totalSpan - totalSpan * 0.5;
+      this.propTileGroups[i].position.x = wrapped;
+    }
+
+    const tSpan = this.treeTotalSpan;
+    if (tSpan > 0) {
+      for (let i = 0; i < this.treeRingItems.length; i++) {
+        const item = this.treeRingItems[i];
+        const raw = item.baseX + this.scrollOffset;
+        item.group.position.x = (((raw + tSpan * 0.5) % tSpan) + tSpan) % tSpan - tSpan * 0.5;
+      }
+    }
+
+    const pSpan = this.planterTotalSpan;
+    if (pSpan > 0) {
+      for (let i = 0; i < this.planterRingItems.length; i++) {
+        const item = this.planterRingItems[i];
+        const raw = item.baseX + this.scrollOffset;
+        item.group.position.x = (((raw + pSpan * 0.5) % pSpan) + pSpan) % pSpan - pSpan * 0.5;
+      }
+    }
+  }
+
   private updateLightingProps(): void {
-    this.streetLights.forEach((sl) => sl.setLit(this.config.nightStreetLights));
+    const c = this.config;
+    const mb = THREE.MathUtils.clamp(c.masterBrightness, 0, 2.0);
+    const nightMix = THREE.MathUtils.clamp(1 - Math.min(mb, 1), 0, 1);
+    const wetFromWeather = c.weather === 'rain' ? Math.max(0.45, c.precipitation * 0.95) : 0;
+    const wetness = Math.max(wetFromWeather, c.wetnessOverride);
+    const power = c.nightStreetLights ? THREE.MathUtils.clamp(c.streetLightIntensity, 0, 3.0) : 0;
+    this.streetLights.forEach((sl) => sl.setLit(c.nightStreetLights, power, nightMix, wetness));
+    this.syncStreetLightSpotPool();
+  }
+
+  private syncStreetLightSpotPool(): void {
+    const c = this.config;
+    const active = c.nightStreetLights && c.streetLightIntensity > 0.001 && this.streetLights.length > 0;
+    if (!active) {
+      for (let i = 0; i < this.streetLightSpots.length; i++) {
+        this.streetLightSpots[i].intensity = 0;
+      }
+      return;
+    }
+
+    const mb = THREE.MathUtils.clamp(c.masterBrightness, 0, 2.0);
+    const nightMix = THREE.MathUtils.clamp(1 - Math.min(mb, 1), 0, 1);
+    const focusLocalX = this.camPanXCurrent - this.intersectionX;
+    const spotCount = this.streetLightSpots.length;
+    const ids = this.streetLightSpotIds;
+    const dists = this.streetLightSpotDists;
+    for (let j = 0; j < spotCount; j++) {
+      ids[j] = -1;
+      dists[j] = Infinity;
+    }
+
+    // Zero-GC top-K closest streetlights along camera focus X
+    for (let i = 0; i < this.streetLights.length; i++) {
+      const d = Math.abs(this.streetLights[i].group.position.x - focusLocalX);
+      if (d >= dists[spotCount - 1]) continue;
+      let insertAt = spotCount - 1;
+      while (insertAt > 0 && d < dists[insertAt - 1]) {
+        dists[insertAt] = dists[insertAt - 1];
+        ids[insertAt] = ids[insertAt - 1];
+        insertAt--;
+      }
+      dists[insertAt] = d;
+      ids[insertAt] = i;
+    }
+
+    const pScale = this.streetLights[0].group.scale.x || 1;
+    const intensityBase =
+      95 * c.streetLightIntensity * THREE.MathUtils.lerp(0.55, 1.0, nightMix) * Math.max(0.55, pScale * pScale);
+    const maxDist = Math.max(18, 26 * pScale);
+
+    for (let j = 0; j < spotCount; j++) {
+      const spot = this.streetLightSpots[j];
+      const idx = ids[j];
+      if (idx < 0) {
+        spot.intensity = 0;
+        continue;
+      }
+      const sl = this.streetLights[idx];
+      const hx = sl.group.position.x + sl.headLocalOffset.x * pScale;
+      const hy = sl.group.position.y + sl.headLocalOffset.y * pScale;
+      const hz = sl.group.position.z + sl.headLocalOffset.z * pScale;
+      spot.position.set(hx, hy, hz);
+      spot.target.position.set(hx, 0, hz - 0.35 * pScale);
+      spot.target.updateMatrixWorld();
+      spot.distance = maxDist;
+      spot.intensity = intensityBase;
+    }
   }
 
   private updateSignalTilt(): void {
@@ -1652,15 +2296,80 @@ export class RoadDisplayEngine {
     this.pedSignals.forEach((s) => s.setTilt(tiltRad * 0.92));
   }
 
+  private isPedestrianVisible(localX: number, localZ: number): boolean {
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    if (w <= 0 || h <= 0) return false;
+    this.worldRoot.updateMatrixWorld(true);
+    this.camera.updateMatrixWorld();
+    const margin = Math.max(1.24, this.config.renderMarginScale);
+    _vec3.set(this.intersectionX + localX, 0.9, localZ);
+    _vec3.applyMatrix4(this.worldRoot.matrixWorld);
+    _vec3.project(this.camera);
+    return _vec3.x >= -margin && _vec3.x <= margin && _vec3.y >= -margin && _vec3.y <= margin;
+  }
+
+  /**
+   * Computes a guaranteed off-screen X offset (outside BOTH viewport & overscan pre-render margin)
+   * on the requested sidewalk end so pedestrians never pop in regardless of zoom, aspect, or pitch.
+   */
+  private findOffscreenSpawnX(dir: 1 | -1, z: number, extraPad = 4.0): number {
+    const baseDist = Math.max(32, 22 * this.camZoomCurrent * this.config.renderMarginScale + 8);
+    let candidate = dir * (baseDist + extraPad);
+    for (let step = 0; step < 10; step++) {
+      if (!this.isPedestrianVisible(candidate, z)) return candidate;
+      candidate += dir * 8.0;
+    }
+    return candidate;
+  }
+
+  private assignWaitSlot(
+    idx: number,
+    side: 1 | -1,
+    walkHalfX: number,
+  ): { x: number; row: 0 | 1 | 2 } {
+    const sameSideIdx = Math.floor(idx / 2);
+    const cols = Math.max(2, Math.min(5, Math.floor((walkHalfX * 2) / 0.78) + 1));
+    const col = sameSideIdx % cols;
+    const row = (Math.floor(sameSideIdx / cols) % 3) as 0 | 1 | 2;
+    const span = walkHalfX * 1.72;
+    const frac = cols === 1 ? 0.5 : col / (cols - 1);
+    const base = (frac - 0.5) * Math.min(span, walkHalfX * 1.88);
+    const stagger = row % 2 === 1 ? (side > 0 ? 0.2 : -0.2) : 0;
+    const microJitter = (Math.random() - 0.5) * 0.22;
+    return {
+      x: THREE.MathUtils.clamp(base + stagger + microJitter, -walkHalfX, walkHalfX),
+      row,
+    };
+  }
+
+  private rollWalkSpeed(baseSpeedFactor: number): number {
+    const spread = THREE.MathUtils.clamp(this.config.pedSpeedVariance, 0, 0.7);
+    // Slow stroller (~0.75-0.95), normal (~1.35), brisk walker (~1.8-2.3 m/s)
+    return THREE.MathUtils.clamp(1.38 * (1 + baseSpeedFactor * spread * 1.12), 0.65, 2.55);
+  }
+
+  private rollPauseTargetX(dir: 1 | -1, walkHalfX: number): number | null {
+    if (Math.random() >= this.config.pedPauseRatio) return null;
+    // Choose a natural sidewalk spot clearly outside the crosswalk apron so paused actors never block kerb ramps
+    const minDist = walkHalfX + 2.2;
+    const spotDist = minDist + Math.random() * 9.5;
+    return (Math.random() > 0.4 ? -dir : dir) * spotDist;
+  }
+
   private syncPedestrians(): void {
     const desired = this.config.crosswalkEnabled ? this.config.pedestrianCount : 0;
     const isRain = this.config.weather === 'rain';
     const ext = this.config.customTexturesEnabled ? this.externalTex?.propTextures : undefined;
-    const pedTexKey = `${Boolean(ext?.fabricAlbedo)}|${Boolean(ext?.umbrellaAlbedo)}`;
+    const wetFromWeather = this.config.weather === 'rain' ? Math.max(0.45, this.config.precipitation * 0.95) : 0;
+    const wetness = Math.max(wetFromWeather, this.config.wetnessOverride);
+    const pedTexKey = `${Boolean(ext?.fabricAlbedo)}|${Boolean(ext?.umbrellaAlbedo)}|${Boolean(ext?.pedestrianHeadAlbedo)}|${Boolean(ext?.pedestrianShoeAlbedo)}`;
 
-    // Always keep umbrellas synced cleanly with weather without resetting actors
+    // Always keep umbrellas, weather surface & speed variance synced cleanly without resetting actors
     for (const p of this.pedestrians) {
       p.rig.setUmbrellaVisible(isRain);
+      p.rig.setWeatherSurface?.(wetness, this.config.snowAmount);
+      p.walkSpeed = this.rollWalkSpeed(p.baseSpeedFactor);
     }
 
     if (pedTexKey !== this.prevPedTexKey) {
@@ -1676,36 +2385,80 @@ export class RoadDisplayEngine {
     if (desired === this.prevPedCount) return;
     this.prevPedCount = desired;
 
-    // Remove excess actors gracefully only when count slider is actively lowered
-    while (this.pedestrians.length > desired) {
-      const p = this.pedestrians.pop()!;
-      this.pedGroup.remove(p.rig.group);
-      p.rig.dispose();
+    // Gracefully retire excess pedestrians (remove immediately only if already strictly off-screen)
+    let activeCount = 0;
+    for (let i = this.pedestrians.length - 1; i >= 0; i--) {
+      const p = this.pedestrians[i];
+      if (activeCount < desired) {
+        p.retiring = false;
+        activeCount += 1;
+      } else {
+        p.retiring = true;
+        if (!this.isPedestrianVisible(p.xOffset, p.z)) {
+          this.pedGroup.remove(p.rig.group);
+          p.rig.dispose();
+          this.pedestrians.splice(i, 1);
+        } else if (p.state === 'waiting' || p.state === 'entering' || p.state === 'paused') {
+          p.state = 'exiting';
+          p.pauseTargetX = null;
+          p.exitDir = p.xOffset >= 0 ? 1 : -1;
+        }
+      }
     }
 
     const { roadHalfW, guideFactor } = this.getRoadMetrics();
+    const walkHalfX = Math.max(0.65, this.getCrosswalkLayout().cwHalfW - 0.35);
     const propTex = this.getPropTextures();
-    while (this.pedestrians.length < desired) {
+    const curbBase = roadHalfW + Math.max(1.05, 0.85 + this.config.guardrailOffset);
+
+    while (activeCount < desired) {
       const idx = this.pedestrians.length;
-      const side: 1 | -1 = idx % 2 === 0 ? 1 : -1;
-      const rig = createPedestrian(5100 + idx * 73, this.glowTex, isRain, propTex);
+      const side: 1 | -1 = Math.random() > 0.5 ? 1 : -1;
+      const slot = this.assignWaitSlot(idx, side, walkHalfX);
+      const rig = createPedestrian(5100 + idx * 73 + Math.floor(Math.random() * 9), this.glowTex, isRain, propTex);
       rig.group.scale.setScalar(guideFactor * 0.96);
+      rig.setWeatherSurface?.(wetness, this.config.snowAmount);
+
+      // Zero pop-in policy: ALWAYS spawn strictly off-screen (never mid-viewport even on initial mount/preset switch).
+      // Tighter staggered spacing keeps sidewalk/crosswalk naturally lively without popping in.
+      const upstreamDir: 1 | -1 = this.config.scrollActive ? (Math.random() > 0.32 ? 1 : -1) : Math.random() > 0.5 ? 1 : -1;
+      const laneBiasZ = (Math.random() - 0.5) * 0.95;
+      const startZ = side * (curbBase + slot.row * 0.5 + 0.35 + laneBiasZ * 0.45);
+      const staggerPad = 1.2 + (idx % 5) * 2.1 + Math.random() * 3.8;
+      const startX = this.findOffscreenSpawnX(upstreamDir, startZ, staggerPad);
+      const baseSpeedFactor = Math.random() * 2 - 1;
+
       const actor: PedestrianActor = {
+        id: this.nextPedId++,
         rig,
-        state: 'waiting',
+        state: 'entering',
+        prePauseState: 'entering',
         fromSide: side,
-        xOffset: (idx % 3 - 1) * 0.55,
-        z: side * (roadHalfW + 0.85 + Math.floor(idx / 2) * 0.35),
-        walkSpeed: 1.25 + (idx % 3) * 0.28,
-        waitTimer: 0.4 + idx * 0.55,
-        gaitPhase: idx * 1.1,
-        exitDir: idx % 2 === 0 ? -1 : 1,
+        xOffset: startX,
+        waitSlotX: slot.x,
+        waitRow: slot.row,
+        z: startZ,
+        laneBiasZ,
+        baseSpeedFactor,
+        walkSpeed: this.rollWalkSpeed(baseSpeedFactor),
+        speedScale: 1.0,
+        waitTimer: 0.25 + Math.random() * 1.65,
+        pauseTimer: 0,
+        pauseTargetX: this.rollPauseTargetX(upstreamDir, walkHalfX),
+        pausePose: Math.random() > 0.42 ? 'phone' : 'look',
+        hasPaused: false,
+        gaitPhase: Math.random() * Math.PI * 2,
+        exitDir: (upstreamDir * -1) as 1 | -1,
+        retiring: false,
+        stuckTimer: 0,
+        detourOffset: 0,
+        detourDir: Math.random() > 0.5 ? 1 : -1,
       };
-      // Position in intersectionGroup local space (crosswalk center is x = 0)
       rig.group.position.set(actor.xOffset, 0.14, actor.z);
-      rig.group.rotation.y = side > 0 ? Math.PI : 0;
+      rig.group.rotation.y = upstreamDir > 0 ? -Math.PI / 2 : Math.PI / 2;
       this.pedGroup.add(rig.group);
       this.pedestrians.push(actor);
+      activeCount += 1;
     }
   }
 
@@ -1744,29 +2497,60 @@ export class RoadDisplayEngine {
 
   private updateSignalVisuals(): void {
     const blinkOn = Math.floor(this.simTime * 3.8) % 2 === 0;
-    this.vehicleSignals.forEach((s) => s.setPhase(this.currentPhase));
-    this.pedSignals.forEach((s) => s.setState(this.currentPedSignal, blinkOn));
+    this.vehicleSignals.forEach((s) => s.setPhase(this.currentPhase, this.currentSignalGlowMul));
+    this.pedSignals.forEach((s) => s.setState(this.currentPedSignal, blinkOn, this.currentSignalGlowMul));
   }
 
   /**
    * Pedestrian State Machine:
-   *   waiting (on curb) -> crossing (walking zebra stripes) -> exiting (reaches opposite sidewalk & departs)
-   * Never abruptly teleports/despawns on signal change!
+   *   entering (off-screen sidewalk -> curb slot)
+   *   -> waiting (on curb apron)
+   *   -> crossing (walking zebra stripes)
+   *   -> exiting (opposite sidewalk -> off-screen recycle or retire)
+   * Includes priority-based collision avoidance (crossing > leading > waiting head > ID),
+   * directional lane splitting, overtaking lateral detour, deadlock detection & recovery,
+   * and final obstacle/boundary clamping so NO actors overlap, freeze, or clip into props.
    */
   private updatePedestrians(dt: number): { crossing: number; waiting: number; exiting: number } {
     const { roadHalfW, sidewalkW, guideFactor } = this.getRoadMetrics();
-    const minWalkAbsZ = roadHalfW + Math.max(0.82, 0.56 + this.config.guardrailOffset);
-    const maxWalkAbsZ = roadHalfW + Math.min(sidewalkW - 0.55, 2.38);
-    const curbZ = minWalkAbsZ + 0.28;
+    const walkHalfX = Math.max(0.65, this.getCrosswalkLayout().cwHalfW - 0.35);
+    const minWalkAbsZ = roadHalfW + Math.max(0.84, 0.56 + this.config.guardrailOffset);
+    const maxWalkAbsZ = THREE.MathUtils.clamp(
+      this.currentPlanterInnerEdgeZ - 0.36,
+      minWalkAbsZ + 1.1,
+      roadHalfW + sidewalkW - 0.55,
+    );
+    const walkMidAbsZ = (minWalkAbsZ + maxWalkAbsZ) * 0.5;
+    const walkHalfBand = Math.max(0.45, (maxWalkAbsZ - minWalkAbsZ) * 0.42);
+    const curbZ = Math.min(minWalkAbsZ + 0.28, maxWalkAbsZ - 0.32);
     const pedMargin = 0.34;
-    const relTileShift = this.propTilesGroup.position.x - this.intersectionX;
+    const relTileShift =
+      (((this.scrollOffset % PROP_TILE_LEN) + PROP_TILE_LEN) % PROP_TILE_LEN) -
+      PROP_TILE_LEN * 0.5 -
+      this.intersectionX;
+    const minClear = Math.max(0.35, this.config.pedClearance * guideFactor * 0.96);
+    const exitOffscreenDist = Math.max(28, 20 * this.camZoomCurrent * this.config.renderMarginScale + 10);
 
-    // Resolve smooth lateral push-out so pedestrians NEVER penetrate planters, trees, cubicles, poles or guardrails
+    // Deterministic priority: crossing > entering > exiting > waiting (+ route progress + ID tie-break)
+    const getPriority = (p: PedestrianActor): number => {
+      if (p.state === 'crossing') {
+        const progress = p.fromSide > 0 ? roadHalfW - p.z : p.z + roadHalfW;
+        return 3000 + progress * 20 - p.id * 0.001;
+      }
+      if (p.state === 'entering') {
+        return 2000 - Math.abs(p.waitSlotX - p.xOffset) * 2 - p.id * 0.001;
+      }
+      if (p.state === 'exiting') {
+        return 1800 + Math.abs(p.xOffset) * 2 - p.id * 0.001;
+      }
+      return 1000 + (p.waitRow === 0 ? 40 : 0) - p.id * 0.001;
+    };
+
+    // Resolve smooth lateral push-out so pedestrians NEVER penetrate planters, trees, cubicles, poles, streetlights or guardrails
     const avoidObstacles = (x: number, z: number): { x: number; z: number } => {
       let rx = x;
       let rz = z;
       const side = rz >= 0 ? 1 : -1;
-      // Keep out of guardrail zone / roadway when on sidewalk
       if (Math.abs(rz) < minWalkAbsZ) rz = side * minWalkAbsZ;
 
       const pushFrom = (box: { minX: number; maxX: number; minZ: number; maxZ: number }) => {
@@ -1777,7 +2561,6 @@ export class RoadDisplayEngine {
         if (rx > mMinX && rx < mMaxX && rz > mMinZ && rz < mMaxZ) {
           const dZUp = Math.abs(rz - mMinZ);
           const dZDown = Math.abs(mMaxZ - rz);
-          // Steer laterally inside pedestrian walkway first before pushing along X
           if (side > 0 && mMinZ >= minWalkAbsZ - 0.25) {
             rz = mMinZ;
           } else if (side < 0 && mMaxZ <= -minWalkAbsZ + 0.25) {
@@ -1793,34 +2576,196 @@ export class RoadDisplayEngine {
       };
 
       for (const box of this.staticObstacleAABBs) pushFrom(box);
-      for (const box of this.tileObstacleAABBs) {
-        // Wrap tile X around player's current local X inside PROP_TILE_LEN (36m)
-        const boxCenterX = (box.minX + box.maxX) * 0.5;
-        const boxHalfX = (box.maxX - box.minX) * 0.5;
-        const wrappedCenter =
-          (((boxCenterX + relTileShift - rx + PROP_TILE_LEN * 0.5) % PROP_TILE_LEN) + PROP_TILE_LEN) % PROP_TILE_LEN -
-          PROP_TILE_LEN * 0.5 +
-          rx;
-        pushFrom({ minX: wrappedCenter - boxHalfX, maxX: wrappedCenter + boxHalfX, minZ: box.minZ, maxZ: box.maxZ });
-      }
+      const checkPeriodicBoxes = (
+        boxes: Array<{ minX: number; maxX: number; minZ: number; maxZ: number }>,
+        span: number,
+        shift: number,
+      ) => {
+        if (span <= 0) return;
+        for (const box of boxes) {
+          const boxCenterX = (box.minX + box.maxX) * 0.5;
+          const boxHalfX = (box.maxX - box.minX) * 0.5;
+          const wrappedCenter =
+            (((boxCenterX + shift - rx + span * 0.5) % span) + span) % span -
+            span * 0.5 +
+            rx;
+          pushFrom({
+            minX: wrappedCenter - boxHalfX,
+            maxX: wrappedCenter + boxHalfX,
+            minZ: box.minZ,
+            maxZ: box.maxZ,
+          });
+        }
+      };
+      checkPeriodicBoxes(this.tileObstacleAABBs, PROP_TILE_LEN, relTileShift);
+      checkPeriodicBoxes(
+        this.treeObstacleAABBs,
+        this.treeTotalSpan,
+        this.scrollOffset - this.intersectionX,
+      );
+      checkPeriodicBoxes(
+        this.planterObstacleAABBs,
+        this.planterTotalSpan,
+        this.scrollOffset - this.intersectionX,
+      );
       return { x: rx, z: rz };
     };
 
-    let crossing = 0;
-    let waiting = 0;
-    let exiting = 0;
+    // Pass 0: Clean up already-retired off-screen actors
+    for (let i = this.pedestrians.length - 1; i >= 0; i--) {
+      const p = this.pedestrians[i];
+      if (p.retiring && p.xOffset > 500) {
+        this.pedGroup.remove(p.rig.group);
+        p.rig.dispose();
+        this.pedestrians.splice(i, 1);
+      }
+    }
 
-    for (const p of this.pedestrians) {
+    // Pass 1: Priority overtaking, directional lane splitting & deadlock-free desired motion
+    const prevX: number[] = [];
+    const prevZ: number[] = [];
+    const desiredSpeedScale: number[] = new Array(this.pedestrians.length).fill(1.0);
+    const detourTarget: number[] = new Array(this.pedestrians.length).fill(0.0);
+
+    if (this.config.pedAvoidanceEnabled) {
+      for (let i = 0; i < this.pedestrians.length; i++) {
+        const a = this.pedestrians[i];
+        const aWalkSW = a.state === 'entering' || a.state === 'exiting';
+        const dirAX = a.state === 'entering' ? Math.sign(a.waitSlotX - a.xOffset) : a.state === 'exiting' ? a.exitDir : 0;
+        const sideSignA = Math.sign(a.z) || 1;
+
+        // Keep-left directional sidewalk flow so oncoming streams pass cleanly without blocking
+        if (aWalkSW && dirAX !== 0) {
+          detourTarget[i] = (dirAX > 0 ? -1 : 1) * Math.min(0.46, walkHalfBand * 0.48);
+        }
+
+        for (let j = i + 1; j < this.pedestrians.length; j++) {
+          const b = this.pedestrians[j];
+          const dx = b.xOffset - a.xOffset;
+          const dz = b.z - a.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > minClear * 2.5) continue;
+
+          // Crossing pedestrians: overtake laterally instead of dead-stopping
+          if (a.state === 'crossing' && b.state === 'crossing') {
+            if (a.fromSide === b.fromSide) {
+              const dirZ = -a.fromSide;
+              const along = dz * dirZ;
+              if (Math.abs(dx) < minClear * 1.05 && Math.abs(along) < minClear * 1.85) {
+                if (along > 0) {
+                  // b is ahead of a -> a shifts laterally around b & maintains brisk pass speed
+                  const passDir = a.xOffset > walkHalfX - 0.5 ? -1 : a.xOffset < -walkHalfX + 0.5 ? 1 : a.detourDir;
+                  detourTarget[i] += passDir * Math.min(minClear * 0.9, walkHalfX * 0.6);
+                  desiredSpeedScale[i] = Math.min(desiredSpeedScale[i], 0.84);
+                } else {
+                  const passDir = b.xOffset > walkHalfX - 0.5 ? -1 : b.xOffset < -walkHalfX + 0.5 ? 1 : b.detourDir;
+                  detourTarget[j] += passDir * Math.min(minClear * 0.9, walkHalfX * 0.6);
+                  desiredSpeedScale[j] = Math.min(desiredSpeedScale[j], 0.84);
+                }
+              }
+            } else if (Math.abs(dx) < minClear * 1.15) {
+              // Opposite crossing directions split left/right cleanly
+              const sep = Math.min(minClear * 0.72, walkHalfX * 0.55);
+              detourTarget[i] += a.fromSide > 0 ? -sep : sep;
+              detourTarget[j] += b.fromSide > 0 ? -sep : sep;
+            }
+          }
+
+          // Sidewalk walking: lane change / overtake for same-dir; stronger separation for head-on
+          const bWalkSW = b.state === 'entering' || b.state === 'exiting';
+          if (aWalkSW && bWalkSW && Math.sign(a.z) === Math.sign(b.z) && Math.abs(dx) < minClear * 2.4) {
+            const dirBX = b.state === 'entering' ? Math.sign(b.waitSlotX - b.xOffset) : b.exitDir;
+            if (dirAX !== 0 && dirAX === dirBX && Math.abs(dz) < minClear * 0.92) {
+              const along = dx * dirAX;
+              if (along > 0 && along < minClear * 1.9) {
+                const absZ = Math.abs(a.z);
+                const passSign = absZ > walkMidAbsZ ? -sideSignA : sideSignA;
+                detourTarget[i] = passSign * Math.min(walkHalfBand * 0.82, minClear * 0.95);
+                desiredSpeedScale[i] = Math.min(desiredSpeedScale[i], 0.82);
+              } else if (along < 0 && -along < minClear * 1.9) {
+                const absZ = Math.abs(b.z);
+                const passSign = absZ > walkMidAbsZ ? -sideSignA : sideSignA;
+                detourTarget[j] = passSign * Math.min(walkHalfBand * 0.82, minClear * 0.95);
+                desiredSpeedScale[j] = Math.min(desiredSpeedScale[j], 0.82);
+              }
+            } else if (dirAX !== dirBX) {
+              const sep = Math.min(walkHalfBand * 0.88, minClear * 0.65);
+              detourTarget[i] = (dirAX > 0 ? -1 : 1) * sep;
+              detourTarget[j] = (dirBX > 0 ? -1 : 1) * sep;
+            }
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < this.pedestrians.length; i++) {
+      const p = this.pedestrians[i];
+      prevX.push(p.xOffset);
+      prevZ.push(p.z);
       p.rig.group.scale.setScalar(guideFactor * 0.96);
 
-      if (p.state === 'waiting') {
-        waiting += 1;
-        // Clamp cleanly inside crosswalk waiting apron between signal poles
-        p.xOffset = THREE.MathUtils.clamp(p.xOffset, -1.35, 1.35);
-        p.z = p.fromSide * THREE.MathUtils.clamp(Math.abs(p.z), curbZ, maxWalkAbsZ);
-        p.rig.setWalkPhase(p.gaitPhase, false);
-        p.rig.group.position.set(p.xOffset, 0.14, p.z);
-        p.rig.group.rotation.y = p.fromSide > 0 ? Math.PI : 0;
+      // Automatic deadlock speed recovery if stuck > 0.35s
+      const targetSpd = p.stuckTimer > 0.35 ? Math.max(0.84, desiredSpeedScale[i]) : desiredSpeedScale[i];
+      p.speedScale = THREE.MathUtils.damp(p.speedScale, targetSpd, 7.0, dt);
+      p.detourOffset = THREE.MathUtils.damp(
+        p.detourOffset,
+        THREE.MathUtils.clamp(detourTarget[i], -1.25, 1.25),
+        4.2,
+        dt,
+      );
+
+      if (p.state === 'entering') {
+        p.waitSlotX = THREE.MathUtils.clamp(p.waitSlotX, -walkHalfX, walkHalfX);
+        const targetZ = p.fromSide * THREE.MathUtils.clamp(curbZ + p.waitRow * 0.52, curbZ, maxWalkAbsZ);
+        const toX = p.waitSlotX - p.xOffset;
+        const step = p.walkSpeed * 1.06 * p.speedScale * dt;
+
+        // Occasional natural sidewalk pause (checking phone / looking around) well clear of crosswalk apron
+        if (
+          !p.retiring &&
+          !p.hasPaused &&
+          p.pauseTargetX !== null &&
+          Math.abs(p.xOffset) > walkHalfX + 1.8 &&
+          Math.abs(p.xOffset - p.pauseTargetX) <= step + 0.18
+        ) {
+          p.prePauseState = 'entering';
+          p.state = 'paused';
+          p.hasPaused = true;
+          p.pauseTimer = 3.2 + Math.random() * 6.0;
+          p.stuckTimer = 0;
+          continue;
+        }
+
+        if (Math.abs(toX) <= step + 0.08) {
+          p.xOffset = p.waitSlotX;
+          p.z = THREE.MathUtils.damp(p.z, targetZ, 5.2, dt);
+          if (Math.abs(p.z - targetZ) < 0.25) {
+            p.state = 'waiting';
+            p.stuckTimer = 0;
+          }
+        } else {
+          p.xOffset += Math.sign(toX) * step;
+          const laneAbsZ = THREE.MathUtils.clamp(walkMidAbsZ + p.laneBiasZ * 0.42 + p.detourOffset, minWalkAbsZ, maxWalkAbsZ);
+          const cruiseZ = p.fromSide * laneAbsZ;
+          p.z = THREE.MathUtils.damp(p.z, Math.abs(toX) < 2.8 ? targetZ : cruiseZ, 3.6, dt);
+        }
+        if (p.stuckTimer > 0.35) {
+          p.z += p.fromSide * p.detourDir * 0.65 * dt;
+        }
+        p.gaitPhase += dt * p.walkSpeed * 4.8 * p.speedScale;
+      } else if (p.state === 'paused') {
+        p.stuckTimer = 0;
+        p.pauseTimer -= dt;
+        if (p.pauseTimer <= 0 || p.retiring) {
+          p.state = p.prePauseState;
+          p.pauseTargetX = null;
+        }
+      } else if (p.state === 'waiting') {
+        p.waitSlotX = THREE.MathUtils.clamp(p.waitSlotX, -walkHalfX, walkHalfX);
+        p.xOffset = THREE.MathUtils.damp(p.xOffset, p.waitSlotX, 4.0, dt);
+        const waitZ = p.fromSide * THREE.MathUtils.clamp(curbZ + p.waitRow * 0.52, curbZ, maxWalkAbsZ);
+        p.z = THREE.MathUtils.damp(p.z, waitZ, 4.0, dt);
+        p.stuckTimer = 0;
 
         if (this.currentPedSignal === 'walk') {
           p.waitTimer -= dt;
@@ -1829,45 +2774,218 @@ export class RoadDisplayEngine {
           }
         }
       } else if (p.state === 'crossing') {
-        crossing += 1;
         const dirZ = -p.fromSide;
-        const speed = this.currentPedSignal === 'walk' ? p.walkSpeed : p.walkSpeed * 1.45;
+        const blinkBoost = this.currentPedSignal === 'walk' ? 1.0 : 1.38;
+        const speed = p.walkSpeed * blinkBoost * p.speedScale;
         p.z += dirZ * speed * dt;
-        p.xOffset = THREE.MathUtils.clamp(p.xOffset, -1.35, 1.35);
+        if (Math.abs(p.detourOffset) > 0.02) {
+          p.xOffset += THREE.MathUtils.clamp(p.detourOffset, -0.9, 0.9) * dt * 1.1;
+        }
+        if (p.stuckTimer > 0.35) {
+          p.xOffset += p.detourDir * 0.72 * dt;
+        }
         p.gaitPhase += dt * speed * 5.2;
-        p.rig.setWalkPhase(p.gaitPhase, true);
-        const onRoad = Math.abs(p.z) < roadHalfW;
-        p.rig.group.position.set(p.xOffset, onRoad ? 0.02 : 0.14, p.z);
-        p.rig.group.rotation.y = dirZ > 0 ? 0 : Math.PI;
 
         if ((p.fromSide > 0 && p.z <= -curbZ) || (p.fromSide < 0 && p.z >= curbZ)) {
           p.z = -p.fromSide * (curbZ + 0.35);
           p.state = 'exiting';
-          p.rig.group.rotation.y = p.exitDir > 0 ? Math.PI / 2 : -Math.PI / 2;
+          p.stuckTimer = 0;
         }
       } else {
-        exiting += 1;
-        p.xOffset += p.exitDir * p.walkSpeed * 0.95 * dt;
-        const walkTargetZ = -p.fromSide * (minWalkAbsZ + (maxWalkAbsZ - minWalkAbsZ) * 0.5);
-        p.z = THREE.MathUtils.damp(p.z, walkTargetZ, 3.0, dt);
-        const safe = avoidObstacles(p.xOffset, p.z);
-        p.z = THREE.MathUtils.clamp(
-          Math.abs(safe.z),
-          minWalkAbsZ,
-          maxWalkAbsZ,
-        ) * (safe.z >= 0 ? 1 : -1);
-        p.gaitPhase += dt * p.walkSpeed * 4.8;
-        p.rig.setWalkPhase(p.gaitPhase, true);
-        p.rig.group.position.set(safe.x, 0.14, p.z);
+        const step = p.walkSpeed * 1.02 * p.speedScale * dt;
+        if (
+          !p.retiring &&
+          !p.hasPaused &&
+          p.pauseTargetX !== null &&
+          Math.abs(p.xOffset) > walkHalfX + 2.1 &&
+          Math.abs(p.xOffset - p.pauseTargetX) <= step + 0.18
+        ) {
+          p.prePauseState = 'exiting';
+          p.state = 'paused';
+          p.hasPaused = true;
+          p.pauseTimer = 3.2 + Math.random() * 6.0;
+          p.stuckTimer = 0;
+          continue;
+        }
+        p.xOffset += p.exitDir * step;
+        const laneAbsZ = THREE.MathUtils.clamp(walkMidAbsZ + p.laneBiasZ * 0.42 + p.detourOffset, minWalkAbsZ, maxWalkAbsZ);
+        const walkTargetZ = -p.fromSide * laneAbsZ;
+        p.z = THREE.MathUtils.damp(p.z, walkTargetZ, 3.6, dt);
+        if (p.stuckTimer > 0.35) {
+          p.z += -p.fromSide * p.detourDir * 0.65 * dt;
+        }
+        p.gaitPhase += dt * p.walkSpeed * 4.8 * p.speedScale;
+      }
+    }
 
-        // Once comfortably off down the sidewalk, re-queue at curb apron naturally
-        if (Math.abs(p.xOffset) > 16) {
-          p.fromSide = (p.fromSide * -1) as 1 | -1;
-          p.xOffset = (Math.random() - 0.5) * 1.4;
-          p.z = p.fromSide * (curbZ + Math.random() * 0.5);
-          p.waitTimer = 0.5 + Math.random() * 1.6;
-          p.state = 'waiting';
-          p.rig.group.rotation.y = p.fromSide > 0 ? Math.PI : 0;
+    // Pass 2: Priority-weighted pairwise minimum-clearance separation (with collinear slide bias to prevent deadlocks)
+    if (this.config.pedAvoidanceEnabled && this.pedestrians.length > 1) {
+      for (let iter = 0; iter < 2; iter++) {
+        for (let i = 0; i < this.pedestrians.length; i++) {
+          const a = this.pedestrians[i];
+          const priA = getPriority(a);
+          const aStationary = a.state === 'waiting' || a.state === 'paused';
+          for (let j = i + 1; j < this.pedestrians.length; j++) {
+            const b = this.pedestrians[j];
+            const dx = b.xOffset - a.xOffset;
+            const dz = b.z - a.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist >= minClear) continue;
+
+            const priB = getPriority(b);
+            const bStationary = b.state === 'waiting' || b.state === 'paused';
+            let nx = dist < 0.001 ? (a.id < b.id ? 1 : -1) : dx / dist;
+            let nz = dist < 0.001 ? 0 : dz / dist;
+
+            // Break collinear head-on deadlocks by adding gentle lateral nudge
+            if (Math.abs(nz) < 0.25 && (a.state === 'entering' || a.state === 'exiting' || b.state === 'paused' || a.state === 'paused')) {
+              nz += (a.detourDir > 0 ? 0.35 : -0.35);
+              const nLen = Math.hypot(nx, nz) || 1;
+              nx /= nLen;
+              nz /= nLen;
+            } else if (Math.abs(nx) < 0.25 && a.state === 'crossing' && b.state === 'crossing') {
+              nx += (a.detourDir > 0 ? 0.32 : -0.32);
+              const nLen = Math.hypot(nx, nz) || 1;
+              nx /= nLen;
+              nz /= nLen;
+            }
+
+            const overlap = minClear - dist;
+            let wA = 0.5;
+            let wB = 0.5;
+            if (aStationary && !bStationary) {
+              wA = 0.1;
+              wB = 0.9;
+            } else if (bStationary && !aStationary) {
+              wA = 0.9;
+              wB = 0.1;
+            } else if (priA > priB) {
+              wA = 0.22;
+              wB = 0.78;
+            } else if (priB > priA) {
+              wA = 0.78;
+              wB = 0.22;
+            }
+
+            a.xOffset -= nx * overlap * wA;
+            a.z -= nz * overlap * wA;
+            b.xOffset += nx * overlap * wB;
+            b.z += nz * overlap * wB;
+          }
+        }
+      }
+    }
+
+    // Pass 3: Final obstacle avoidance, deadlock detection, strict boundary clamp & off-screen recycle
+    let crossing = 0;
+    let waiting = 0;
+    let exiting = 0;
+
+    for (let i = this.pedestrians.length - 1; i >= 0; i--) {
+      const p = this.pedestrians[i];
+
+      if (p.state === 'waiting') {
+        waiting += 1;
+        p.xOffset = THREE.MathUtils.clamp(p.xOffset, -walkHalfX, walkHalfX);
+        p.z = p.fromSide * THREE.MathUtils.clamp(Math.abs(p.z), curbZ, maxWalkAbsZ);
+        p.stuckTimer = 0;
+        p.rig.setPose?.(p.pausePose, this.simTime + p.id * 1.7);
+        p.rig.setWalkPhase(p.gaitPhase, false);
+        p.rig.group.position.set(p.xOffset, 0.14, p.z);
+        p.rig.group.rotation.y = p.fromSide > 0 ? Math.PI : 0;
+      } else if (p.state === 'paused') {
+        waiting += 1;
+        const safe = avoidObstacles(p.xOffset, p.z);
+        const sideSign = p.prePauseState === 'entering' ? p.fromSide : -p.fromSide;
+        p.xOffset = safe.x;
+        p.z = sideSign * THREE.MathUtils.clamp(Math.abs(safe.z), minWalkAbsZ, maxWalkAbsZ);
+        p.stuckTimer = 0;
+        p.rig.setPose?.(p.pausePose, this.simTime + p.id * 2.1);
+        p.rig.setWalkPhase(p.gaitPhase, false);
+        p.rig.group.position.set(p.xOffset, 0.14, p.z);
+        // Face gently toward the roadway while checking phone or looking around
+        p.rig.group.rotation.y = sideSign > 0 ? Math.PI + Math.sin(p.id) * 0.45 : Math.sin(p.id) * 0.45;
+      } else if (p.state === 'crossing') {
+        crossing += 1;
+        p.xOffset = THREE.MathUtils.clamp(p.xOffset, -walkHalfX, walkHalfX);
+        const moved = Math.hypot(p.xOffset - prevX[i], p.z - prevZ[i]);
+        if (moved < 0.005) {
+          p.stuckTimer += dt;
+          if (p.stuckTimer > 1.15) {
+            p.detourDir = (p.detourDir * -1) as 1 | -1;
+            p.stuckTimer = 0.45;
+          }
+        } else {
+          p.stuckTimer = Math.max(0, p.stuckTimer - dt * 2.5);
+        }
+        const onRoad = Math.abs(p.z) < roadHalfW;
+        p.rig.setPose?.('walk', this.simTime);
+        p.rig.setWalkPhase(p.gaitPhase, true);
+        p.rig.group.position.set(p.xOffset, onRoad ? 0.02 : 0.14, p.z);
+        const dirZ = -p.fromSide;
+        p.rig.group.rotation.y = dirZ > 0 ? 0 : Math.PI;
+      } else {
+        // Both 'entering' and 'exiting' walk strictly inside sidewalk clear lane (road/guardrail/planters/trees/lights)
+        if (p.state === 'exiting') exiting += 1;
+        const safe = avoidObstacles(p.xOffset, p.z);
+        const sideSign = p.state === 'entering' ? p.fromSide : -p.fromSide;
+        p.xOffset = safe.x;
+        p.z = sideSign * THREE.MathUtils.clamp(Math.abs(safe.z), minWalkAbsZ, maxWalkAbsZ);
+
+        const moveX = p.xOffset - prevX[i];
+        const moveZ = p.z - prevZ[i];
+        const moved = Math.hypot(moveX, moveZ);
+        if (moved < 0.005) {
+          p.stuckTimer += dt;
+          if (p.stuckTimer > 1.15) {
+            p.detourDir = (p.detourDir * -1) as 1 | -1;
+            p.stuckTimer = 0.45;
+          }
+        } else {
+          p.stuckTimer = Math.max(0, p.stuckTimer - dt * 2.5);
+        }
+
+        p.rig.setPose?.('walk', this.simTime);
+        p.rig.setWalkPhase(p.gaitPhase, true);
+        p.rig.group.position.set(p.xOffset, 0.14, p.z);
+        if (moved > 0.002) {
+          p.rig.group.rotation.y = Math.atan2(moveX, moveZ);
+        }
+
+        // Only recycle or despawn once strictly OUTSIDE both the visible viewport AND overscan margin!
+        if (p.state === 'exiting' && Math.abs(p.xOffset) > exitOffscreenDist) {
+          const isVisible = this.isPedestrianVisible(p.xOffset, p.z);
+          if (!isVisible) {
+            if (p.retiring) {
+              this.pedGroup.remove(p.rig.group);
+              p.rig.dispose();
+              this.pedestrians.splice(i, 1);
+              continue;
+            }
+            // Re-enter cleanly from guaranteed off-screen upstream sidewalk end with fresh random traits
+            const nextSide = (Math.random() > 0.4 ? -p.fromSide : p.fromSide) as 1 | -1;
+            const slot = this.assignWaitSlot(i + Math.floor(Math.random() * 5), nextSide, walkHalfX);
+            const enterDir: 1 | -1 = this.config.scrollActive ? (Math.random() > 0.32 ? 1 : -1) : Math.random() > 0.5 ? 1 : -1;
+            p.laneBiasZ = (Math.random() - 0.5) * 0.95;
+            const nextZ = nextSide * THREE.MathUtils.clamp(walkMidAbsZ + p.laneBiasZ * 0.45, minWalkAbsZ, maxWalkAbsZ);
+            p.fromSide = nextSide;
+            p.waitSlotX = slot.x;
+            p.waitRow = slot.row;
+            p.baseSpeedFactor = Math.random() * 2 - 1;
+            p.walkSpeed = this.rollWalkSpeed(p.baseSpeedFactor);
+            p.xOffset = this.findOffscreenSpawnX(enterDir, nextZ, 1.5 + Math.random() * 6.5);
+            p.z = nextZ;
+            p.waitTimer = 0.25 + Math.random() * 1.8;
+            p.pauseTargetX = this.rollPauseTargetX(enterDir, walkHalfX);
+            p.pausePose = Math.random() > 0.42 ? 'phone' : 'look';
+            p.hasPaused = false;
+            p.exitDir = (enterDir * -1) as 1 | -1;
+            p.state = 'entering';
+            p.stuckTimer = 0;
+            p.detourOffset = 0;
+            p.rig.group.position.set(p.xOffset, 0.14, p.z);
+            p.rig.group.rotation.y = enterDir > 0 ? -Math.PI / 2 : Math.PI / 2;
+          }
         }
       }
     }
@@ -1878,12 +2996,15 @@ export class RoadDisplayEngine {
   private getGuideWorldDimensions() {
     const c = this.config;
     const { forwardLaneCenterZ } = this.getRoadMetrics();
+    const { stopLineOffset } = this.getCrosswalkLayout();
     const len = c.guideLength * c.guideScaleMult;
     const wid = c.guideWidth * c.guideScaleMult;
-    const stopLineInitX = CROSSWALK_X + STOP_LINE_OFFSET;
-    const stopLineWorldX = this.intersectionX + STOP_LINE_OFFSET;
-    // Anchor vehicle nicely behind the initial stop line near screen center
-    const centerX = c.stopAtLine ? THREE.MathUtils.clamp(stopLineInitX + len * 0.5 + 0.72, 1.5, 4.4) : 2.0;
+    const stopLineInitX = CROSSWALK_X + stopLineOffset;
+    const stopLineWorldX = this.intersectionX + stopLineOffset;
+    // Anchor vehicle nicely behind the dynamic stop line near screen center
+    const centerX = c.stopAtLine
+      ? THREE.MathUtils.clamp(stopLineInitX + len * 0.5 + 0.72, 1.5, 5.4)
+      : 2.0;
     return { centerX, centerZ: forwardLaneCenterZ, len, wid, stopLineX: stopLineWorldX };
   }
 
@@ -1921,9 +3042,11 @@ export class RoadDisplayEngine {
     this.trackRightMesh.position.set(centerX + len * 0.25 + trackLen * 0.42, 0.025, centerZ + halfTrackZ);
 
     // Rear-tire spray mist (rain) or snow dust plume (snow)
+    const pMul = this.currentParticleLightMul;
+    this.trackMat.opacity *= pMul;
     const spMat = this.sprayPoints.material as THREE.PointsMaterial;
     spMat.color.setHex(c.weather === 'snow' ? 0xf6faff : 0xcbe2f5);
-    spMat.opacity = showSpray ? (c.weather === 'snow' ? 0.56 : 0.44 * Math.max(0.35, c.precipitation)) : 0;
+    spMat.opacity = showSpray ? (c.weather === 'snow' ? 0.56 : 0.44 * Math.max(0.35, c.precipitation)) * pMul : 0;
     spMat.size = (c.weather === 'snow' ? 0.88 : 0.62) * Math.max(0.6, c.tireTrackScale * 0.85);
 
     for (let i = 0; i < this.sprayData.length; i++) {
@@ -1970,14 +3093,16 @@ export class RoadDisplayEngine {
       r.mesh.scale.set(sc, 1, sc);
       const wrapX = (((r.baseX + this.scrollOffset + 12) % 24) + 24) % 24 - 12;
       r.mesh.position.set(wrapX, 0.028, r.baseZ);
-      r.mat.opacity = (1 - prog) * 0.42 * c.precipitation;
+      r.mat.opacity = (1 - prog) * 0.42 * c.precipitation * pMul;
     }
 
     // Precipitation particles (single slider `precipitation` controls intensity)
     const isRain = c.weather === 'rain' && c.precipitation > 0.01;
     const isSnow = c.weather === 'snow' && c.precipitation > 0.01;
-    this.rainLines.visible = isRain;
-    this.snowPoints.visible = isSnow;
+    this.rainLines.visible = isRain && pMul > 0.01;
+    this.snowPoints.visible = isSnow && pMul > 0.01;
+    (this.rainLines.material as THREE.LineBasicMaterial).opacity = 0.34 * pMul;
+    (this.snowPoints.material as THREE.PointsMaterial).opacity = 0.85 * pMul;
 
     if (isRain) {
       const activeCount = Math.floor(this.rainSeeds.length * c.precipitation);
@@ -2046,6 +3171,13 @@ export class RoadDisplayEngine {
     const pitchRad = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(this.camPitchCurrent, 28, 89.85));
     const camY = Math.sin(pitchRad) * baseDist;
     const camZ = Math.cos(pitchRad) * baseDist;
+
+    const nextFar = Math.max(380, 340 * this.config.renderMarginScale);
+    if (Math.abs(this.camera.far - nextFar) > 1) {
+      this.camera.far = nextFar;
+      this.camera.updateProjectionMatrix();
+    }
+    this.outerGround.scale.setScalar(Math.max(1, this.config.renderMarginScale * 0.92));
 
     this.camera.position.set(this.camPanXCurrent, camY, this.camPanZCurrent + camZ);
     this.camera.up.set(0, 1, 0);
@@ -2255,30 +3387,32 @@ export class RoadDisplayEngine {
 
     setUvOffset(this.curbMat.map);
     setUvOffset(this.curbMat.normalMap);
+    setUvOffset(this.curbMat.roughnessMap);
 
     setUvOffset(this.tactileMat.map);
     setUvOffset(this.tactileMat.normalMap);
+    setUvOffset(this.tactileMat.roughnessMap);
 
     setUvOffset(this.grateMat.map);
     setUvOffset(this.grateMat.roughnessMap);
     setUvOffset(this.grateMat.normalMap);
 
-    // Periodic roadside props (trees, planters, poles, overhead wires, cubicle, streetlights)
-    const propShift =
-      (((this.scrollOffset % PROP_TILE_LEN) + PROP_TILE_LEN) % PROP_TILE_LEN) - PROP_TILE_LEN * 0.5;
-    this.propTilesGroup.position.x = propShift;
+    // Periodic roadside props ring buffer (each tile keeps its fixed seed & wraps at ±90m off-screen)
+    this.updatePropTilePositions();
 
-    // Intersection (crosswalk, stop line, curb aprons, signals & pedestrians) locked together
+    // Intersection (crosswalk twins, stop line, curb aprons, guardrail openings, signals, streetlights & pedestrians) locked together
+    const loopMeters = this.getIntersectionLoopMeters();
     this.intersectionX =
-      (((CROSSWALK_X + this.scrollOffset + INTERSECTION_LOOP * 0.5) % INTERSECTION_LOOP) + INTERSECTION_LOOP) %
-        INTERSECTION_LOOP -
-      INTERSECTION_LOOP * 0.5;
+      (((CROSSWALK_X + this.scrollOffset + loopMeters * 0.5) % loopMeters) + loopMeters) %
+        loopMeters -
+      loopMeters * 0.5;
     this.intersectionGroup.position.x = this.intersectionX;
     this.asphaltUniforms.uIntersectionX.value = this.intersectionX;
+    this.syncStreetLightSpotPool();
 
-    // Lock scrolling road markings exactly to the 64m intersectionX cycle so lines/symbols NEVER overlap crosswalk
+    // Lock scrolling road markings exactly to the 64m marking tile (loopMeters is always a multiple of 64m)
     if (this.markingsMat.map) {
-      this.markingsMat.map.offset.x = -(((this.intersectionX + ROAD_LENGTH * 0.5) / INTERSECTION_LOOP) % 1);
+      this.markingsMat.map.offset.x = -(((this.intersectionX + ROAD_LENGTH * 0.5) / MARKING_TILE_LEN) % 1);
     }
 
     // 4. Weather, tracks, spray, ripples
@@ -2415,6 +3549,7 @@ export class RoadDisplayEngine {
     this.asphaltTexSet?.dispose();
     this.sidewalkTexSet?.dispose();
     this.tactileTexSet?.dispose();
+    this.tactileWarnTexSet?.dispose();
     this.curbTexSet?.dispose();
     this.grateTexSet?.dispose();
     this.markingsTex?.dispose();
@@ -2426,6 +3561,8 @@ export class RoadDisplayEngine {
     this.planterCardTex?.dispose();
     this.housingMetalTexSet.dispose();
     this.galvanizedTexSet.dispose();
+    this.streetLampOpticTexSet.dispose();
+    this.guardrailTexSet?.dispose();
     this.concretePropTexSet.dispose();
     this.planterFrameTexSet?.dispose();
     this.soilTex?.dispose();

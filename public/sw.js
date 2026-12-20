@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v0.5';
+const CACHE_VERSION = 'v0.9.7';
 const CACHE_NAME = `road-display-3d-${CACHE_VERSION}`;
 
 const PRECACHE_URLS = [

@@ -197,6 +197,16 @@ export function ControlPanel({
                   onChange={(v) => onUpdate({ panZ: v })}
                 />
               </div>
+              <SliderField
+                label="描画先読み倍率"
+                value={config.renderMarginScale}
+                min={1.0}
+                max={2.0}
+                step={0.05}
+                decimals={2}
+                unit="×"
+                onChange={(v) => onUpdate({ renderMarginScale: v })}
+              />
               <button
                 type="button"
                 onClick={onResetCamera}
@@ -403,14 +413,53 @@ export function ControlPanel({
                 label="歩行者人数"
                 value={config.pedestrianCount}
                 min={0}
-                max={8}
+                max={14}
                 step={1}
                 decimals={0}
                 unit="人"
                 onChange={(v) => onUpdate({ pedestrianCount: v })}
               />
+              <div className="grid grid-cols-2 gap-2 items-center">
+                <ToggleRow
+                  label="歩行者同士回避"
+                  checked={config.pedAvoidanceEnabled}
+                  onChange={(v) => onUpdate({ pedAvoidanceEnabled: v })}
+                />
+                <SliderField
+                  label="歩行者間隔"
+                  value={config.pedClearance}
+                  min={0.4}
+                  max={1.6}
+                  step={0.05}
+                  decimals={2}
+                  unit="m"
+                  onChange={(v) => onUpdate({ pedClearance: v })}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <SliderField
+                  label="立ち止まり率"
+                  value={Math.round(config.pedPauseRatio * 100)}
+                  min={0}
+                  max={65}
+                  step={1}
+                  decimals={0}
+                  unit="%"
+                  onChange={(v) => onUpdate({ pedPauseRatio: Number((v / 100).toFixed(2)) })}
+                />
+                <SliderField
+                  label="速度ばらつき"
+                  value={Math.round(config.pedSpeedVariance * 100)}
+                  min={0}
+                  max={70}
+                  step={1}
+                  decimals={0}
+                  unit="%"
+                  onChange={(v) => onUpdate({ pedSpeedVariance: Number((v / 100).toFixed(2)) })}
+                />
+              </div>
               <p className="text-[11px] text-slate-400 font-mono-num">
-                横断中 {status.crossingPedestrians} · 待機 {status.waitingPedestrians} · 退場 {status.exitingPedestrians}
+                横断中 {status.crossingPedestrians} · 待機/停止 {status.waitingPedestrians} · 退場 {status.exitingPedestrians}
                 {status.stoppedBySafetyInterlock ? ' — 歩行者横断のため発進待機中' : ''}
               </p>
               <SliderField
@@ -423,149 +472,262 @@ export function ControlPanel({
                 unit="秒"
                 onChange={(v) => onUpdate({ idleHideSec: v })}
               />
+              <ToggleRow
+                label="上下パネル表示（自動非表示連動）"
+                checked={config.panelsVisible}
+                onChange={(v) => onUpdate({ panelsVisible: v, topBarVisible: v })}
+              />
             </div>
           </div>
         )}
 
-        {activeTab === 'road' && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="space-y-2.5">
-              <SectionHeading title="車線構成" note={laneInfo.label} />
-              <div className="flex flex-col gap-1.5">
-                <label className="text-[11px] text-slate-400">車線数パターン</label>
-                <select
-                  value={config.laneConfig}
-                  onChange={(e) => onUpdate({ laneConfig: e.target.value as LaneConfig })}
-                  className="h-9 px-2.5 rounded-md bg-slate-900 border border-white/15 text-[12px] text-slate-100 focus:outline-none focus:border-sky-400"
-                >
-                  <option value="oneway-1">一方通行 1車線</option>
-                  <option value="oneway-2">一方通行 2車線</option>
-                  <option value="oneway-3">一方通行 3車線</option>
-                  <option value="twoway-1">往復 1車線ずつ（計2）</option>
-                  <option value="twoway-2">往復 2車線ずつ（計4）</option>
-                </select>
-              </div>
-              <SliderField
-                label="車線幅スケール"
-                value={config.laneWidthScale}
-                min={0.6}
-                max={2.2}
-                step={0.02}
-                decimals={2}
-                unit="×"
-                onChange={(v) => onUpdate({ laneWidthScale: v })}
-              />
-              <ToggleRow
-                label="中央線（黄色実線）"
-                checked={config.centerLineYellow}
-                disabled={laneInfo.isOneWay}
-                note={laneInfo.isOneWay ? '一通無効' : undefined}
-                onChange={(v) => onUpdate({ centerLineYellow: v })}
-              />
-              <div className="grid grid-cols-2 gap-1.5">
-                <ToggleRow
-                  label="横断歩道"
-                  checked={config.crosswalkEnabled}
-                  onChange={(v) => onUpdate({ crosswalkEnabled: v })}
-                />
-                <ToggleRow
-                  label="停止線"
-                  checked={config.stopLineEnabled}
-                  onChange={(v) => onUpdate({ stopLineEnabled: v })}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2.5">
-              <SectionHeading title="路面標示・補助標識" />
-              <div className="grid grid-cols-2 gap-1.5">
-                <ToggleRow
-                  label="ひし形マーク ◇"
-                  checked={config.diamondMarkEnabled}
-                  onChange={(v) => onUpdate({ diamondMarkEnabled: v })}
-                />
-                <ToggleRow
-                  label="転回禁止"
-                  checked={config.noUTurnEnabled}
-                  disabled={laneInfo.isOneWay}
-                  note={laneInfo.isOneWay ? '往復のみ' : undefined}
-                  onChange={(v) => onUpdate({ noUTurnEnabled: v })}
-                />
-              </div>
-              <ToggleRow
-                label="バス優先標示"
-                checked={config.busPriorityEnabled}
-                disabled={laneInfo.isSingleLane}
-                note={laneInfo.isSingleLane ? '1車線制限' : undefined}
-                onChange={(v) => onUpdate({ busPriorityEnabled: v })}
-              />
-              <div className="flex flex-col gap-1">
-                <label className="text-[11px] text-slate-400">速度制限数字（縦長日本仕様）</label>
-                <div className="grid grid-cols-5 gap-1">
-                  {([0, 30, 40, 50, 60] as SpeedLimitValue[]).map((sp) => (
-                    <button
-                      key={sp}
-                      type="button"
-                      onClick={() => onUpdate({ speedLimit: sp })}
-                      className={`py-1.5 rounded text-[11px] font-mono-num border transition-colors ${
-                        config.speedLimit === sp
-                          ? 'bg-sky-500/25 border-sky-400 text-white'
-                          : 'bg-slate-900/65 border-white/10 text-slate-300 hover:bg-slate-800'
-                      }`}
+        {activeTab === 'road' && (() => {
+          const effectiveCwWear = config.crosswalkWearLinked
+            ? Math.min(1, Math.max(0, config.markingWear + config.crosswalkWearBias))
+            : config.crosswalkWear;
+          return (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-2.5">
+                <SectionHeading title="車線構成・横断歩道" note={laneInfo.label} />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="flex flex-col gap-1 col-span-2">
+                    <label className="text-[11px] text-slate-400">車線数パターン</label>
+                    <select
+                      value={config.laneConfig}
+                      onChange={(e) => onUpdate({ laneConfig: e.target.value as LaneConfig })}
+                      className="h-9 px-2.5 rounded-md bg-slate-900 border border-white/15 text-[12px] text-slate-100 focus:outline-none focus:border-sky-400"
                     >
-                      {sp === 0 ? 'なし' : sp}
-                    </button>
-                  ))}
+                      <option value="oneway-1">一方通行 1車線</option>
+                      <option value="oneway-2">一方通行 2車線</option>
+                      <option value="oneway-3">一方通行 3車線</option>
+                      <option value="twoway-1">往復 1車線ずつ（計2）</option>
+                      <option value="twoway-2">往復 2車線ずつ（計4）</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <SliderField
+                    label="車線幅スケール"
+                    value={config.laneWidthScale}
+                    min={0.6}
+                    max={2.2}
+                    step={0.02}
+                    decimals={2}
+                    unit="×"
+                    onChange={(v) => onUpdate({ laneWidthScale: v })}
+                  />
+                  <SliderField
+                    label="横断歩道の幅"
+                    value={config.crosswalkWidth}
+                    min={2.0}
+                    max={10.0}
+                    step={0.1}
+                    decimals={1}
+                    unit="m"
+                    onChange={(v) => onUpdate({ crosswalkWidth: v })}
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <SliderField
+                    label="縞の本数"
+                    value={config.crosswalkStripeCount}
+                    min={4}
+                    max={16}
+                    step={1}
+                    decimals={0}
+                    unit="本"
+                    onChange={(v) => onUpdate({ crosswalkStripeCount: Math.round(v) })}
+                  />
+                  <SliderField
+                    label="縞の幅比率"
+                    value={config.crosswalkStripeRatio}
+                    min={0.3}
+                    max={0.78}
+                    step={0.02}
+                    decimals={2}
+                    onChange={(v) => onUpdate({ crosswalkStripeRatio: v })}
+                  />
+                </div>
+                <SliderField
+                  label="停止線との距離"
+                  value={config.crosswalkStopGap}
+                  min={0.5}
+                  max={8.0}
+                  step={0.1}
+                  decimals={1}
+                  unit="m"
+                  onChange={(v) => onUpdate({ crosswalkStopGap: v })}
+                />
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>横断歩道・信号ループ周期</span>
+                    <span className="font-mono-num text-slate-300">{config.crosswalkLoopMeters}m</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {([64, 128, 192] as const).map((len) => (
+                      <button
+                        key={len}
+                        type="button"
+                        onClick={() => onUpdate({ crosswalkLoopMeters: len })}
+                        className={`py-1 rounded text-[11px] font-mono-num border transition-colors ${
+                          config.crosswalkLoopMeters === len
+                            ? 'bg-sky-500/25 border-sky-400 text-white'
+                            : 'bg-slate-900/65 border-white/10 text-slate-300 hover:bg-slate-800'
+                        }`}
+                      >
+                        {len}m
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <ToggleRow
+                  label="中央線（黄色実線）"
+                  checked={config.centerLineYellow}
+                  disabled={laneInfo.isOneWay}
+                  note={laneInfo.isOneWay ? '一通無効' : undefined}
+                  onChange={(v) => onUpdate({ centerLineYellow: v })}
+                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <ToggleRow
+                    label="横断歩道"
+                    checked={config.crosswalkEnabled}
+                    onChange={(v) => onUpdate({ crosswalkEnabled: v })}
+                  />
+                  <ToggleRow
+                    label="停止線"
+                    checked={config.stopLineEnabled}
+                    onChange={(v) => onUpdate({ stopLineEnabled: v })}
+                  />
                 </div>
               </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[11px] text-slate-400">進行方向矢印</label>
-                <select
-                  value={config.arrowStyle}
-                  onChange={(e) => onUpdate({ arrowStyle: e.target.value as ArrowStyle })}
-                  className="h-9 px-2.5 rounded-md bg-slate-900 border border-white/15 text-[12px] text-slate-100 focus:outline-none focus:border-sky-400"
-                >
-                  <option value="none">なし</option>
-                  <option value="straight">直進のみ</option>
-                  <option value="left">左折のみ</option>
-                  <option value="right">右折のみ</option>
-                  <option value="straight-left" disabled={laneInfo.isSingleLane}>
-                    直進＋左折{laneInfo.isSingleLane ? '（複数車線）' : ''}
-                  </option>
-                  <option value="straight-right" disabled={laneInfo.isSingleLane}>
-                    直進＋右折{laneInfo.isSingleLane ? '（複数車線）' : ''}
-                  </option>
-                </select>
+
+              <div className="space-y-2.5">
+                <SectionHeading title="路面標示・補助標識" />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <ToggleRow
+                    label="ひし形マーク ◇"
+                    checked={config.diamondMarkEnabled}
+                    onChange={(v) => onUpdate({ diamondMarkEnabled: v })}
+                  />
+                  <ToggleRow
+                    label="転回禁止"
+                    checked={config.noUTurnEnabled}
+                    disabled={laneInfo.isOneWay}
+                    note={laneInfo.isOneWay ? '往復のみ' : undefined}
+                    onChange={(v) => onUpdate({ noUTurnEnabled: v })}
+                  />
+                </div>
+                <ToggleRow
+                  label="バス優先標示"
+                  checked={config.busPriorityEnabled}
+                  disabled={laneInfo.isSingleLane}
+                  note={laneInfo.isSingleLane ? '1車線制限' : undefined}
+                  onChange={(v) => onUpdate({ busPriorityEnabled: v })}
+                />
+                <div className="flex flex-col gap-1">
+                  <label className="text-[11px] text-slate-400">速度制限数字（縦長日本仕様）</label>
+                  <div className="grid grid-cols-5 gap-1">
+                    {([0, 30, 40, 50, 60] as SpeedLimitValue[]).map((sp) => (
+                      <button
+                        key={sp}
+                        type="button"
+                        onClick={() => onUpdate({ speedLimit: sp })}
+                        className={`py-1.5 rounded text-[11px] font-mono-num border transition-colors ${
+                          config.speedLimit === sp
+                            ? 'bg-sky-500/25 border-sky-400 text-white'
+                            : 'bg-slate-900/65 border-white/10 text-slate-300 hover:bg-slate-800'
+                        }`}
+                      >
+                        {sp === 0 ? 'なし' : sp}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="text-[11px] text-slate-400">進行方向矢印</label>
+                  <select
+                    value={config.arrowStyle}
+                    onChange={(e) => onUpdate({ arrowStyle: e.target.value as ArrowStyle })}
+                    className="h-9 px-2.5 rounded-md bg-slate-900 border border-white/15 text-[12px] text-slate-100 focus:outline-none focus:border-sky-400"
+                  >
+                    <option value="none">なし</option>
+                    <option value="straight">直進のみ</option>
+                    <option value="left">左折のみ</option>
+                    <option value="right">右折のみ</option>
+                    <option value="straight-left" disabled={laneInfo.isSingleLane}>
+                      直進＋左折{laneInfo.isSingleLane ? '（複数車線）' : ''}
+                    </option>
+                    <option value="straight-right" disabled={laneInfo.isSingleLane}>
+                      直進＋右折{laneInfo.isSingleLane ? '（複数車線）' : ''}
+                    </option>
+                  </select>
+                </div>
+                <ToggleRow
+                  label="標示の向きを走行方向に同期"
+                  checked={config.markingOrientationSync}
+                  note="往復反転"
+                  onChange={(v) => onUpdate({ markingOrientationSync: v })}
+                />
+              </div>
+
+              <div className="space-y-2.5">
+                <SectionHeading
+                  title="摩耗・標示スケール"
+                  note={`実効横断摩耗 ${Math.round(effectiveCwWear * 100)}%`}
+                />
+                <SliderField
+                  label="白線・標示の擦れ具合"
+                  value={config.markingWear}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  decimals={2}
+                  onChange={(v) => onUpdate({ markingWear: v })}
+                />
+                <ToggleRow
+                  label="横断歩道の擦れを連動"
+                  checked={config.crosswalkWearLinked}
+                  note={config.crosswalkWearLinked ? '連動＋微調整' : '個別'}
+                  onChange={(v) => onUpdate({ crosswalkWearLinked: v })}
+                />
+                {config.crosswalkWearLinked ? (
+                  <SliderField
+                    label="横断歩道の擦れ微調整"
+                    value={config.crosswalkWearBias}
+                    min={-0.5}
+                    max={0.5}
+                    step={0.01}
+                    decimals={2}
+                    onChange={(v) => onUpdate({ crosswalkWearBias: v })}
+                  />
+                ) : (
+                  <SliderField
+                    label="横断歩道の擦れ具合（個別）"
+                    value={config.crosswalkWear}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    decimals={2}
+                    onChange={(v) => onUpdate({ crosswalkWear: v })}
+                  />
+                )}
+                <SliderField
+                  label="標示サイズ微調整"
+                  value={config.markingScale}
+                  min={0.5}
+                  max={3.0}
+                  step={0.05}
+                  decimals={2}
+                  unit="×"
+                  onChange={(v) => onUpdate({ markingScale: v })}
+                />
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  横断歩道の幅・本数・停止線距離を変えても、標示配置・ガードレール開口・歩行者待機帯を自動再計算して重なりを防ぎます。
+                </p>
               </div>
             </div>
-
-            <div className="space-y-2.5">
-              <SectionHeading title="摩耗・標示スケール" note="destination-out分離" />
-              <SliderField
-                label="白線・標示の擦れ具合"
-                value={config.markingWear}
-                min={0}
-                max={1}
-                step={0.01}
-                decimals={2}
-                onChange={(v) => onUpdate({ markingWear: v })}
-              />
-              <SliderField
-                label="標示サイズ微調整"
-                value={config.markingScale}
-                min={0.5}
-                max={3.0}
-                step={0.05}
-                decimals={2}
-                unit="×"
-                onChange={(v) => onUpdate({ markingScale: v })}
-              />
-              <p className="text-[11px] leading-relaxed text-slate-400">
-                実寸拡大した速度数字・ひし形（◇）・矢印を横断歩道と同一64m周期で自動配置し、重なりや横断帯との交差を防止します。
-              </p>
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {activeTab === 'surface' && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -723,10 +885,30 @@ export function ControlPanel({
                 decimals={2}
                 onChange={(v) => onUpdate({ precipitation: v })}
               />
+              <SliderField
+                label="全体明るさ（0で真っ暗）"
+                value={config.masterBrightness}
+                min={0}
+                max={2.0}
+                step={0.01}
+                decimals={2}
+                unit="×"
+                onChange={(v) => onUpdate({ masterBrightness: v })}
+              />
               <ToggleRow
                 label="街灯点灯（夜間／夕暮れ）"
                 checked={config.nightStreetLights}
                 onChange={(v) => onUpdate({ nightStreetLights: v })}
+              />
+              <SliderField
+                label="街灯の明かり強度"
+                value={config.streetLightIntensity}
+                min={0}
+                max={3.0}
+                step={0.05}
+                decimals={2}
+                unit="×"
+                onChange={(v) => onUpdate({ streetLightIntensity: v })}
               />
             </div>
 
@@ -828,16 +1010,44 @@ export function ControlPanel({
                   <option value="winter">冬（落葉）</option>
                 </select>
               </div>
+              <div className="grid grid-cols-2 gap-2">
+                <SliderField
+                  label="街路樹スケール"
+                  value={config.treeScale}
+                  min={0.35}
+                  max={3.5}
+                  step={0.05}
+                  decimals={2}
+                  unit="×"
+                  onChange={(v) => onUpdate({ treeScale: v })}
+                />
+                <SliderField
+                  label="街路樹の縁石離隔"
+                  value={config.treeOffset}
+                  min={0.0}
+                  max={4.5}
+                  step={0.05}
+                  decimals={2}
+                  unit="m"
+                  onChange={(v) => onUpdate({ treeOffset: v })}
+                />
+              </div>
               <SliderField
-                label="街路樹スケール"
-                value={config.treeScale}
-                min={0.35}
-                max={3.5}
-                step={0.05}
-                decimals={2}
-                unit="×"
-                onChange={(v) => onUpdate({ treeScale: v })}
+                label="街路樹の間隔"
+                value={config.treeSpacing}
+                min={6.0}
+                max={36.0}
+                step={0.5}
+                decimals={1}
+                unit="m"
+                disabled={!config.treesEnabled}
+                onChange={(v) => onUpdate({ treeSpacing: v })}
               />
+              {config.guideLinkedScale && config.treesEnabled && (
+                <div className="text-[10px] text-slate-400 -mt-1 font-mono-num">
+                  実効間隔: {Math.min(48, Math.max(5, config.treeSpacing * linkedFactor)).toFixed(1)}m（ガイド連動）
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-1.5">
                 <ToggleRow
                   label="プランター／花壇"
@@ -869,16 +1079,44 @@ export function ControlPanel({
                   <option value="dark-metal">ダークメタル（艶消し）</option>
                 </select>
               </div>
+              <div className="grid grid-cols-2 gap-2">
+                <SliderField
+                  label="花壇スケール"
+                  value={config.planterScale}
+                  min={0.35}
+                  max={3.5}
+                  step={0.05}
+                  decimals={2}
+                  unit="×"
+                  onChange={(v) => onUpdate({ planterScale: v })}
+                />
+                <SliderField
+                  label="花壇の縁石離隔"
+                  value={config.planterOffset}
+                  min={0.0}
+                  max={4.5}
+                  step={0.05}
+                  decimals={2}
+                  unit="m"
+                  onChange={(v) => onUpdate({ planterOffset: v })}
+                />
+              </div>
               <SliderField
-                label="花壇スケール"
-                value={config.planterScale}
-                min={0.35}
-                max={3.5}
-                step={0.05}
-                decimals={2}
-                unit="×"
-                onChange={(v) => onUpdate({ planterScale: v })}
+                label="花壇の間隔"
+                value={config.planterSpacing}
+                min={3.0}
+                max={24.0}
+                step={0.5}
+                decimals={1}
+                unit="m"
+                disabled={!config.plantersEnabled}
+                onChange={(v) => onUpdate({ planterSpacing: v })}
               />
+              {config.guideLinkedScale && config.plantersEnabled && (
+                <div className="text-[10px] text-slate-400 -mt-1 font-mono-num">
+                  実効間隔: {Math.min(36, Math.max(2.8, config.planterSpacing * linkedFactor)).toFixed(1)}m（ガイド連動）
+                </div>
+              )}
             </div>
 
             <div className="space-y-2.5">
@@ -944,6 +1182,7 @@ export function ControlPanel({
                 step={0.05}
                 decimals={2}
                 unit="×"
+                disabled={!config.polesEnabled}
                 onChange={(v) => onUpdate({ poleScale: v })}
               />
               <ToggleRow
@@ -961,6 +1200,44 @@ export function ControlPanel({
                 unit="×"
                 onChange={(v) => onUpdate({ cubicleScale: v })}
               />
+              <div className="pt-1 border-t border-white/10 space-y-2">
+                <div className="flex items-baseline justify-between text-[11px] text-slate-400">
+                  <span>街灯配置</span>
+                  <span>横断歩道自動除外</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <SliderField
+                    label="街灯オフセット"
+                    value={config.streetLightOffsetX}
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    decimals={1}
+                    unit="m"
+                    onChange={(v) => onUpdate({ streetLightOffsetX: v })}
+                  />
+                  <SliderField
+                    label="街灯間隔"
+                    value={config.streetLightSpacing}
+                    min={8}
+                    max={36}
+                    step={0.5}
+                    decimals={1}
+                    unit="m"
+                    onChange={(v) => onUpdate({ streetLightSpacing: v })}
+                  />
+                </div>
+                <SliderField
+                  label="街灯の明かり強度"
+                  value={config.streetLightIntensity}
+                  min={0}
+                  max={3.0}
+                  step={0.05}
+                  decimals={2}
+                  unit="×"
+                  onChange={(v) => onUpdate({ streetLightIntensity: v })}
+                />
+              </div>
             </div>
 
             <div className="space-y-2.5">
@@ -977,6 +1254,38 @@ export function ControlPanel({
                   onChange={(v) => onUpdate({ tactileBlockEnabled: v })}
                 />
               </div>
+              {config.tactileBlockEnabled && (
+                <div className="rounded-lg border border-amber-400/15 bg-amber-950/15 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-amber-200/80">
+                    <span>点字ブロック寸法（1枚 = 正方形 1:1 固定）</span>
+                    {config.guideLinkedScale && (
+                      <span className="font-mono text-amber-200/90">
+                        実寸 {Math.min(1.2, Math.max(0.16, config.tactileTileSize * getGuideLinkedFactor(config))).toFixed(2)}m
+                      </span>
+                    )}
+                  </div>
+                  <SliderField
+                    label="1枚あたりの辺長"
+                    value={config.tactileTileSize}
+                    min={0.2}
+                    max={0.6}
+                    step={0.01}
+                    decimals={2}
+                    unit="m"
+                    onChange={(v) => onUpdate({ tactileTileSize: v })}
+                  />
+                </div>
+              )}
+              <SliderField
+                label="歩道幅倍率"
+                value={config.sidewalkWidthScale}
+                min={0.75}
+                max={1.8}
+                step={0.05}
+                decimals={2}
+                unit="×"
+                onChange={(v) => onUpdate({ sidewalkWidthScale: v })}
+              />
               <div className="grid grid-cols-2 gap-1.5">
                 <div className="flex flex-col gap-1">
                   <label className="text-[11px] text-slate-400">タイルパターン</label>

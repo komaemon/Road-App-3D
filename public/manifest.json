@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Road Display 3D v0.5",
+  "name": "Road Display 3D v0.9.7",
   "short_name": "RoadDisp3D",
-  "version": "0.5",
+  "version": "0.9.7",
   "description": "ミニカーやスケールモデル展示用の3D道路ディスプレイ（PBR路面・信号機・天候・積雪・路外設備）。",
   "start_url": "/",
   "scope": "/",

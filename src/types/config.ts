@@ -1,8 +1,14 @@
-export const APP_VERSION = 'v0.5';
+export const APP_VERSION = 'v0.9.7';
 
 export type MotionEasing = 'sin' | 'easeInOut' | 'cubic' | 'linear';
 
 export type WeatherMode = 'sunny' | 'cloudy' | 'rain' | 'snow';
+
+export type PresetRoadCategory = 'city' | 'bypass' | 'mountain-highway' | 'residential';
+
+export type PresetRoadFilter = 'all' | PresetRoadCategory;
+
+export type PresetWeatherFilter = 'all' | WeatherMode;
 
 export type SeasonMode = 'spring' | 'summer' | 'autumn' | 'winter';
 
@@ -82,6 +88,10 @@ export interface RoadDisplayConfig {
   panZ: number; // world offset Z
   headingDeg: number; // travel heading, 0 = left (-X)
   idleHideSec: number; // 5 to 120, default 20
+  topBarVisible: boolean; // legacy alias kept in sync with panelsVisible
+  panelsVisible: boolean; // synchronized top bar + bottom 6-tab panel visibility
+  panelWakeMode: 'click-or-double-tap'; // hover wake removed in v0.9.7
+  renderMarginScale: number; // 1.0 to 2.0 viewport overscan / pre-render margin
 
   // Driving & Vehicle Guide
   scrollActive: boolean;
@@ -106,12 +116,24 @@ export interface RoadDisplayConfig {
   trafficLightScale: number;
   trafficLightTiltBias: number; // 0 to 35 deg upward compensation
   trafficLightTiltAuto: boolean; // optional pitch-linked auto tilt
-  pedestrianCount: number; // 0 to 8
+  pedestrianCount: number; // 0 to 14
+  pedClearance: number; // 0.40 to 1.60m minimum spacing radius
+  pedAvoidanceEnabled: boolean; // pedestrian-to-pedestrian steering & separation
+  pedPauseRatio: number; // 0.0 to 0.65 share of walkers who pause naturally on sidewalk
+  pedSpeedVariance: number; // 0.0 to 0.70 individual walking speed diversity
 
   // Road & Markings
   laneConfig: LaneConfig;
   laneWidthScale: number;
   crosswalkEnabled: boolean;
+  crosswalkWidth: number; // 2.0 to 10.0 meters
+  crosswalkLoopMeters: 64 | 128 | 192; // periodic intersection anchor loop length (multiples of 64m marking tile)
+  crosswalkStripeCount: number; // 4 to 16 zebra stripes
+  crosswalkStripeRatio: number; // 0.30 to 0.78 stripe paint fill ratio
+  crosswalkStopGap: number; // 0.5 to 8.0 meters gap to stop line
+  crosswalkWearLinked: boolean; // link crosswalk wear to markingWear
+  crosswalkWearBias: number; // -0.5 to +0.5 fine adjustment when linked
+  crosswalkWear: number; // 0.0 to 1.0 standalone crosswalk wear when unlinked
   stopLineEnabled: boolean;
   diamondMarkEnabled: boolean;
   speedLimit: SpeedLimitValue;
@@ -120,6 +142,7 @@ export interface RoadDisplayConfig {
   busPriorityEnabled: boolean;
   markingWear: number; // 0.0 (fresh) to 1.0 (heavily worn)
   markingScale: number;
+  markingOrientationSync: boolean; // lock all road marking orientations to lane travel direction
   centerLineYellow: boolean;
 
   // Surface, Asphalt & Snow
@@ -142,16 +165,24 @@ export interface RoadDisplayConfig {
   sunElevationDeg: number; // 10 to 85
   ambientIntensity: number; // 0.05 to 2.0
   shadowSoftness: number; // 0.5 to 5.0
+  masterBrightness: number; // 0.00 (pitch black) to 2.00 master exposure/light gain
   nightStreetLights: boolean;
+  streetLightIntensity: number; // 0.00 to 3.00 luminaire glow & ground illumination gain
 
   // Roadside Props
   treesEnabled: boolean;
   season: SeasonMode;
   treeScale: number;
+  treeOffset: number; // 0.0 to 4.5m extra setback from curb/road edge
+  treeSpacing: number; // 6.0 to 36.0m longitudinal pitch between street trees
   plantersEnabled: boolean;
   flowerPalette: FlowerPalette;
   planterStyle: PlanterMaterialStyle;
   planterScale: number;
+  planterOffset: number; // 0.0 to 4.5m extra setback from curb/walkway
+  planterSpacing: number; // 3.0 to 24.0m longitudinal pitch between planters
+  streetLightOffsetX: number; // -12 to +12m along-road shift
+  streetLightSpacing: number; // 8 to 36m pitch between streetlights
   polesEnabled: boolean;
   wiresEnabled: boolean;
   poleScale: number;
@@ -164,12 +195,14 @@ export interface RoadDisplayConfig {
   gutterEnabled: boolean;
   gutterRust: number; // 0 to 1
   gutterScale: number;
+  sidewalkWidthScale: number; // 0.75 to 1.80 multiplier over widened 5.85m base sidewalk
   sidewalkPattern: SidewalkPattern;
   sidewalkColorPreset: SidewalkColorPreset;
   sidewalkTileScale: number;
   sidewalkGroutWidth: number; // 0.01 to 0.18
   sidewalkColorVariation: number; // 0 to 1
   tactileBlockEnabled: boolean;
+  tactileTileSize: number; // 0.20 to 0.60m per 1:1 square tile
   propScale: number; // global roadside prop fine scale
 }
 
@@ -178,6 +211,9 @@ export interface HistoryEntry {
   label: string;
   savedAt: string;
   config: RoadDisplayConfig;
+  presetId?: string;
+  presetWeatherFilter?: PresetWeatherFilter;
+  presetRoadFilter?: PresetRoadFilter;
 }
 
 export interface SimulationStatus {
@@ -200,6 +236,10 @@ export const DEFAULT_CONFIG: RoadDisplayConfig = {
   panZ: 0,
   headingDeg: 0,
   idleHideSec: 20,
+  topBarVisible: true,
+  panelsVisible: true,
+  panelWakeMode: 'click-or-double-tap',
+  renderMarginScale: 1.35,
 
   // Driving & Guide
   scrollActive: true,
@@ -224,12 +264,24 @@ export const DEFAULT_CONFIG: RoadDisplayConfig = {
   trafficLightScale: 1.0,
   trafficLightTiltBias: 16,
   trafficLightTiltAuto: false,
-  pedestrianCount: 4,
+  pedestrianCount: 7,
+  pedClearance: 0.78,
+  pedAvoidanceEnabled: true,
+  pedPauseRatio: 0.22,
+  pedSpeedVariance: 0.35,
 
   // Road & Markings
   laneConfig: 'twoway-1',
   laneWidthScale: 1.0,
   crosswalkEnabled: true,
+  crosswalkWidth: 3.8,
+  crosswalkLoopMeters: 128,
+  crosswalkStripeCount: 8,
+  crosswalkStripeRatio: 0.56,
+  crosswalkStopGap: 1.2,
+  crosswalkWearLinked: true,
+  crosswalkWearBias: 0.0,
+  crosswalkWear: 0.22,
   stopLineEnabled: true,
   diamondMarkEnabled: true,
   speedLimit: 40,
@@ -238,6 +290,7 @@ export const DEFAULT_CONFIG: RoadDisplayConfig = {
   busPriorityEnabled: false,
   markingWear: 0.22,
   markingScale: 1.0,
+  markingOrientationSync: true,
   centerLineYellow: true,
 
   // Surface & Snow
@@ -260,16 +313,24 @@ export const DEFAULT_CONFIG: RoadDisplayConfig = {
   sunElevationDeg: 52,
   ambientIntensity: 0.88,
   shadowSoftness: 3.4,
+  masterBrightness: 1.0,
   nightStreetLights: false,
+  streetLightIntensity: 1.0,
 
   // Roadside Props
   treesEnabled: true,
   season: 'summer',
   treeScale: 1.0,
+  treeOffset: 1.85,
+  treeSpacing: 12.0,
   plantersEnabled: true,
   flowerPalette: 'mixed',
   planterStyle: 'concrete',
   planterScale: 1.0,
+  planterOffset: 0.72,
+  planterSpacing: 12.0,
+  streetLightOffsetX: 0.0,
+  streetLightSpacing: 18.0,
   polesEnabled: true,
   wiresEnabled: true,
   poleScale: 1.0,
@@ -282,12 +343,14 @@ export const DEFAULT_CONFIG: RoadDisplayConfig = {
   gutterEnabled: true,
   gutterRust: 0.35,
   gutterScale: 1.0,
+  sidewalkWidthScale: 1.0,
   sidewalkPattern: 'interlocking',
   sidewalkColorPreset: 'gray',
   sidewalkTileScale: 1.0,
   sidewalkGroutWidth: 0.022,
   sidewalkColorVariation: 0.35,
   tactileBlockEnabled: true,
+  tactileTileSize: 0.3,
   propScale: 1.0,
 };
 
@@ -340,6 +403,14 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     panZ: clampNum(src.panZ, -24, 24, d.panZ),
     headingDeg: clampNum(src.headingDeg, -180, 180, d.headingDeg),
     idleHideSec: clampNum(src.idleHideSec, 5, 120, d.idleHideSec),
+    topBarVisible: asBool(src.panelsVisible ?? src.topBarVisible, d.topBarVisible),
+    panelsVisible: asBool(src.panelsVisible ?? src.topBarVisible, d.panelsVisible),
+    panelWakeMode: asEnum<'click-or-double-tap'>(
+      src.panelWakeMode,
+      ['click-or-double-tap'],
+      d.panelWakeMode,
+    ),
+    renderMarginScale: clampNum(src.renderMarginScale, 1.0, 2.0, d.renderMarginScale),
 
     scrollActive: asBool(src.scrollActive, d.scrollActive),
     speedKmh: clampNum(src.speedKmh, 0, 160, d.speedKmh),
@@ -366,11 +437,25 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     trafficLightScale: clampNum(src.trafficLightScale, 0.4, 3.0, d.trafficLightScale),
     trafficLightTiltBias: clampNum(src.trafficLightTiltBias, 0, 35, d.trafficLightTiltBias),
     trafficLightTiltAuto: asBool(src.trafficLightTiltAuto, d.trafficLightTiltAuto),
-    pedestrianCount: Math.round(clampNum(src.pedestrianCount, 0, 8, d.pedestrianCount)),
+    pedestrianCount: Math.round(clampNum(src.pedestrianCount, 0, 14, d.pedestrianCount)),
+    pedClearance: clampNum(src.pedClearance, 0.4, 1.6, d.pedClearance),
+    pedAvoidanceEnabled: asBool(src.pedAvoidanceEnabled, d.pedAvoidanceEnabled),
+    pedPauseRatio: clampNum(src.pedPauseRatio, 0.0, 0.65, d.pedPauseRatio),
+    pedSpeedVariance: clampNum(src.pedSpeedVariance, 0.0, 0.7, d.pedSpeedVariance),
 
     laneConfig,
     laneWidthScale: clampNum(src.laneWidthScale, 0.6, 2.2, d.laneWidthScale),
     crosswalkEnabled: asBool(src.crosswalkEnabled, d.crosswalkEnabled),
+    crosswalkWidth: clampNum(src.crosswalkWidth, 2.0, 10.0, d.crosswalkWidth),
+    crosswalkLoopMeters: ([64, 128, 192] as number[]).includes(Number(src.crosswalkLoopMeters))
+      ? (Number(src.crosswalkLoopMeters) as 64 | 128 | 192)
+      : d.crosswalkLoopMeters,
+    crosswalkStripeCount: Math.round(clampNum(src.crosswalkStripeCount, 4, 16, d.crosswalkStripeCount)),
+    crosswalkStripeRatio: clampNum(src.crosswalkStripeRatio, 0.3, 0.78, d.crosswalkStripeRatio),
+    crosswalkStopGap: clampNum(src.crosswalkStopGap, 0.5, 8.0, d.crosswalkStopGap),
+    crosswalkWearLinked: asBool(src.crosswalkWearLinked, d.crosswalkWearLinked),
+    crosswalkWearBias: clampNum(src.crosswalkWearBias, -0.5, 0.5, d.crosswalkWearBias),
+    crosswalkWear: clampNum(src.crosswalkWear, 0, 1, d.crosswalkWear),
     stopLineEnabled: asBool(src.stopLineEnabled, d.stopLineEnabled),
     diamondMarkEnabled: asBool(src.diamondMarkEnabled, d.diamondMarkEnabled),
     speedLimit,
@@ -383,6 +468,7 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     busPriorityEnabled: asBool(src.busPriorityEnabled, d.busPriorityEnabled),
     markingWear: clampNum(src.markingWear, 0, 1, d.markingWear),
     markingScale: clampNum(src.markingScale, 0.5, 3.0, d.markingScale),
+    markingOrientationSync: asBool(src.markingOrientationSync, d.markingOrientationSync),
     centerLineYellow: asBool(src.centerLineYellow, d.centerLineYellow),
 
     asphaltTone: clampNum(src.asphaltTone, 0.12, 0.62, d.asphaltTone),
@@ -403,11 +489,15 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     sunElevationDeg: clampNum(src.sunElevationDeg, 8, 88, d.sunElevationDeg),
     ambientIntensity: clampNum(src.ambientIntensity, 0.05, 2.2, d.ambientIntensity),
     shadowSoftness: clampNum(src.shadowSoftness, 0.5, 6.0, d.shadowSoftness),
+    masterBrightness: clampNum(src.masterBrightness, 0.0, 2.0, d.masterBrightness),
     nightStreetLights: asBool(src.nightStreetLights, d.nightStreetLights),
+    streetLightIntensity: clampNum(src.streetLightIntensity, 0.0, 3.0, d.streetLightIntensity),
 
     treesEnabled: asBool(src.treesEnabled, d.treesEnabled),
     season: asEnum<SeasonMode>(src.season, ['spring', 'summer', 'autumn', 'winter'], d.season),
     treeScale: clampNum(src.treeScale, 0.35, 3.5, d.treeScale),
+    treeOffset: clampNum(src.treeOffset, 0.0, 4.5, d.treeOffset),
+    treeSpacing: clampNum(src.treeSpacing, 6.0, 36.0, d.treeSpacing),
     plantersEnabled: asBool(src.plantersEnabled, d.plantersEnabled),
     flowerPalette: asEnum<FlowerPalette>(
       src.flowerPalette,
@@ -420,6 +510,10 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
       d.planterStyle,
     ),
     planterScale: clampNum(src.planterScale, 0.35, 3.5, d.planterScale),
+    planterOffset: clampNum(src.planterOffset, 0.0, 4.5, d.planterOffset),
+    planterSpacing: clampNum(src.planterSpacing, 3.0, 24.0, d.planterSpacing),
+    streetLightOffsetX: clampNum(src.streetLightOffsetX, -12, 12, d.streetLightOffsetX),
+    streetLightSpacing: clampNum(src.streetLightSpacing, 8, 36, d.streetLightSpacing),
     polesEnabled: asBool(src.polesEnabled, d.polesEnabled),
     wiresEnabled: asBool(src.wiresEnabled, d.wiresEnabled),
     poleScale: clampNum(src.poleScale, 0.35, 3.2, d.poleScale),
@@ -436,6 +530,7 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     gutterEnabled: asBool(src.gutterEnabled, d.gutterEnabled),
     gutterRust: clampNum(src.gutterRust, 0, 1, d.gutterRust),
     gutterScale: clampNum(src.gutterScale, 0.35, 3.0, d.gutterScale),
+    sidewalkWidthScale: clampNum(src.sidewalkWidthScale, 0.75, 1.8, d.sidewalkWidthScale),
     sidewalkPattern: asEnum<SidewalkPattern>(
       src.sidewalkPattern,
       ['interlocking', 'checker', 'herringbone', 'large-slab', 'tile-grid', 'tactile-accent'],
@@ -450,6 +545,7 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     sidewalkGroutWidth: clampNum(src.sidewalkGroutWidth, 0.01, 0.18, d.sidewalkGroutWidth),
     sidewalkColorVariation: clampNum(src.sidewalkColorVariation, 0, 1, d.sidewalkColorVariation),
     tactileBlockEnabled: asBool(src.tactileBlockEnabled, d.tactileBlockEnabled),
+    tactileTileSize: clampNum(src.tactileTileSize, 0.2, 0.6, d.tactileTileSize),
     propScale: clampNum(src.propScale, 0.4, 2.8, d.propScale),
   };
 }

@@ -1,5 +1,5 @@
 {
-  "name": "Road Display 3D v0.5",
+  "name": "Road Display 3D v0.9.7",
   "description": "ミニカー・スケールモデル展示用の高精細3D道路ディスプレイ。真上〜斜め俯瞰、信号機、天候・積雪・濡れPBR路面、摩耗マスク付き路面標示、路外設備をリアルタイム制御。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
