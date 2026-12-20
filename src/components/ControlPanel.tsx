@@ -1048,6 +1048,30 @@ export function ControlPanel({
                   実効間隔: {Math.min(48, Math.max(5, config.treeSpacing * linkedFactor)).toFixed(1)}m（ガイド連動）
                 </div>
               )}
+              <div className="grid grid-cols-2 gap-2">
+                <SliderField
+                  label="枝密度・骨格"
+                  value={config.treeBranchDensity}
+                  min={0.4}
+                  max={1.8}
+                  step={0.05}
+                  decimals={2}
+                  unit="×"
+                  disabled={!config.treesEnabled}
+                  onChange={(v) => onUpdate({ treeBranchDensity: v })}
+                />
+                <SliderField
+                  label="葉密度・ボリューム"
+                  value={config.treeFoliageDensity}
+                  min={0.3}
+                  max={1.6}
+                  step={0.05}
+                  decimals={2}
+                  unit="×"
+                  disabled={!config.treesEnabled}
+                  onChange={(v) => onUpdate({ treeFoliageDensity: v })}
+                />
+              </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <ToggleRow
                   label="プランター／花壇"

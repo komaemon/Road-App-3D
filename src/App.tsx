@@ -7,6 +7,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { ControlPanel } from './components/ControlPanel';
+import { ErrorFallback } from './components/ErrorFallback';
 import { GuideFrameOverlay } from './components/GuideFrameOverlay';
 import { PresetBar } from './components/PresetBar';
 import { ROAD_PRESETS } from './data/presets';
@@ -82,6 +83,7 @@ export default function App() {
   const [texStatuses, setTexStatuses] = useState<CustomTextureStatusMap>(INITIAL_TEX_STATUS);
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const [guideCorners, setGuideCorners] = useState<GuideCornerScreenPoints | null>(null);
+  const [engineError, setEngineError] = useState<string | null>(null);
 
   const {
     presetId: selectedPresetId,
@@ -152,19 +154,32 @@ export default function App() {
 
   // Mount Three.js engine once inside dedicated isolated container ref
   useEffect(() => {
-    if (!mountRef.current) return;
-    const engine = new RoadDisplayEngine(mountRef.current, config, {
-      onStatus: setStatus,
-      onTextureStatus: setTexStatuses,
-      onGuideFrame: setGuideCorners,
-      onCameraGesture: (patch) => {
-        setConfig((prev) => ({ ...prev, ...patch }));
-      },
-    });
-    engineRef.current = engine;
+    const container = mountRef.current;
+    if (!container) return;
+    let engine: RoadDisplayEngine | null = null;
+    try {
+      engine = new RoadDisplayEngine(container, config, {
+        onStatus: setStatus,
+        onTextureStatus: setTexStatuses,
+        onGuideFrame: setGuideCorners,
+        onCameraGesture: (patch) => {
+          setConfig((prev) => ({ ...prev, ...patch }));
+        },
+      });
+      engineRef.current = engine;
+      setEngineError(null);
+    } catch (err) {
+      console.error('RoadDisplayEngine init failed:', err);
+      container.innerHTML = '';
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
 
     return () => {
-      engine.dispose();
+      try {
+        engine?.dispose();
+      } catch (err) {
+        console.error('RoadDisplayEngine dispose failed:', err);
+      }
       engineRef.current = null;
     };
     // Intentionally initialize WebGL once to prevent tearing down canvas on UI updates
@@ -173,7 +188,12 @@ export default function App() {
 
   // Push config changes to Three.js engine & persist locally
   useEffect(() => {
-    engineRef.current?.applyConfig(config);
+    try {
+      engineRef.current?.applyConfig(config);
+    } catch (err) {
+      console.error('RoadDisplayEngine applyConfig failed:', err);
+      setEngineError(err instanceof Error ? err.message : String(err));
+    }
     saveCurrentConfig(config);
   }, [config]);
 
@@ -452,6 +472,10 @@ export default function App() {
   const canRevert =
     (isPresetDirty && Boolean(selectedPreset)) ||
     Boolean(previousPresetId && ROAD_PRESETS.some((p) => p.id === previousPresetId));
+
+  if (engineError) {
+    return <ErrorFallback message={engineError} />;
+  }
 
   return (
     <div

@@ -1,4 +1,4 @@
-export const APP_VERSION = 'v0.9.7';
+export const APP_VERSION = 'v0.9.8';
 
 export type MotionEasing = 'sin' | 'easeInOut' | 'cubic' | 'linear';
 
@@ -175,6 +175,8 @@ export interface RoadDisplayConfig {
   treeScale: number;
   treeOffset: number; // 0.0 to 4.5m extra setback from curb/road edge
   treeSpacing: number; // 6.0 to 36.0m longitudinal pitch between street trees
+  treeBranchDensity: number; // 0.4 to 1.8 skeletal secondary/twig density
+  treeFoliageDensity: number; // 0.3 to 1.6 layered foliage volume & canopy openness
   plantersEnabled: boolean;
   flowerPalette: FlowerPalette;
   planterStyle: PlanterMaterialStyle;
@@ -323,6 +325,8 @@ export const DEFAULT_CONFIG: RoadDisplayConfig = {
   treeScale: 1.0,
   treeOffset: 1.85,
   treeSpacing: 12.0,
+  treeBranchDensity: 1.0,
+  treeFoliageDensity: 1.0,
   plantersEnabled: true,
   flowerPalette: 'mixed',
   planterStyle: 'concrete',
@@ -498,6 +502,8 @@ export function normalizeConfig(raw: unknown): RoadDisplayConfig {
     treeScale: clampNum(src.treeScale, 0.35, 3.5, d.treeScale),
     treeOffset: clampNum(src.treeOffset, 0.0, 4.5, d.treeOffset),
     treeSpacing: clampNum(src.treeSpacing, 6.0, 36.0, d.treeSpacing),
+    treeBranchDensity: clampNum(src.treeBranchDensity, 0.4, 1.8, d.treeBranchDensity),
+    treeFoliageDensity: clampNum(src.treeFoliageDensity, 0.3, 1.6, d.treeFoliageDensity),
     plantersEnabled: asBool(src.plantersEnabled, d.plantersEnabled),
     flowerPalette: asEnum<FlowerPalette>(
       src.flowerPalette,

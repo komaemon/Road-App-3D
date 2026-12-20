@@ -20,7 +20,8 @@ export type OptionalPropTextureKey =
   | 'fabricAlbedo'
   | 'umbrellaAlbedo'
   | 'pedestrianHeadAlbedo'
-  | 'pedestrianShoeAlbedo';
+  | 'pedestrianShoeAlbedo'
+  | 'barkAlbedo';
 
 const PROP_TEXTURE_CANDIDATES: Record<OptionalPropTextureKey, { stems: string[]; isColor: boolean }> = {
   concreteAlbedo: { stems: ['concrete_albedo', 'planter_concrete'], isColor: true },
@@ -33,6 +34,7 @@ const PROP_TEXTURE_CANDIDATES: Record<OptionalPropTextureKey, { stems: string[];
   umbrellaAlbedo: { stems: ['umbrella_albedo'], isColor: true },
   pedestrianHeadAlbedo: { stems: ['pedestrian_head', 'hair_albedo'], isColor: true },
   pedestrianShoeAlbedo: { stems: ['pedestrian_shoe', 'shoe_albedo'], isColor: true },
+  barkAlbedo: { stems: ['bark_albedo', 'tree_bark'], isColor: true },
 };
 
 export interface LoadedCustomTextures {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { FlowerPalette, GuardrailColor, SeasonMode } from '../types/config';
 import {
   buildPedestrianCardTextures,
@@ -53,8 +54,21 @@ export interface SharedSignalLensTextures {
 }
 
 export interface SharedBarkTextures {
-  albedo: THREE.CanvasTexture;
+  albedo: THREE.Texture;
   normal: THREE.CanvasTexture;
+  roughness?: THREE.CanvasTexture;
+}
+
+export interface StreetTreeFoliageSets {
+  inner: THREE.Texture[];
+  mid: THREE.Texture[];
+  outer: THREE.Texture[];
+}
+
+export interface StreetTreeRig {
+  group: THREE.Group;
+  setLighting: (sunPower: number, nightMix: number, wetness: number, sunHex: number) => void;
+  dispose: () => void;
 }
 
 export interface SharedPropTextures {
@@ -634,10 +648,171 @@ export function createPedestrianSignalRig(
   };
 }
 
+let cachedCurvedLeafGeo: THREE.BufferGeometry | null = null;
+
+function getCurvedFoliageCardGeo(): THREE.BufferGeometry {
+  if (cachedCurvedLeafGeo) return cachedCurvedLeafGeo;
+  const g = new THREE.PlaneGeometry(1, 1, 3, 3);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    // Gentle dome/cup arch so clusters keep organic depth from oblique 30°-60° views
+    const r2 = x * x + y * y;
+    const z = (0.14 - r2 * 0.42);
+    pos.setZ(i, z);
+  }
+  g.computeVertexNormals();
+  cachedCurvedLeafGeo = g;
+  return g;
+}
+
 /**
- * Creates a botanical street tree using furrowed bark trunk, tapered branches,
- * and layered high-resolution alpha cards (zero icosahedron/sphere blobs!)
- * with customDepthMaterial so sunlight casts real dappled leaf shadows.
+ * Generates a tapered organic branch Tube-like BufferGeometry with baked vertex colors:
+ * - Ground damp/moss AO near root base
+ * - Subtle underside self-AO
+ * - Top-facing frost/snow mask scaled by snowAmount (zero fragile custom GLSL needed)
+ */
+function buildTaperedBranchGeometry(
+  curve: THREE.CatmullRomCurve3,
+  tubularSegs: number,
+  radialSegs: number,
+  rStart: number,
+  rEnd: number,
+  snowAmount: number,
+  isTrunkOrRoot = false,
+): THREE.BufferGeometry {
+  const pts = curve.getPoints(tubularSegs);
+  const tangents: THREE.Vector3[] = [];
+  for (let i = 0; i <= tubularSegs; i++) {
+    tangents.push(curve.getTangent(i / tubularSegs).normalize());
+  }
+
+  // Parallel transport frame so branches never twist awkwardly along curves
+  const normals: THREE.Vector3[] = [];
+  const binormals: THREE.Vector3[] = [];
+  const ref = Math.abs(tangents[0].y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  let n0 = new THREE.Vector3().crossVectors(tangents[0], ref).normalize();
+  let b0 = new THREE.Vector3().crossVectors(tangents[0], n0).normalize();
+  normals.push(n0.clone());
+  binormals.push(b0.clone());
+
+  for (let i = 1; i <= tubularSegs; i++) {
+    const prevT = tangents[i - 1];
+    const currT = tangents[i];
+    const axis = new THREE.Vector3().crossVectors(prevT, currT);
+    const sinA = axis.length();
+    if (sinA > 1e-5) {
+      axis.divideScalar(sinA);
+      const angle = Math.acos(THREE.MathUtils.clamp(prevT.dot(currT), -1, 1));
+      n0 = n0.clone().applyAxisAngle(axis, angle).normalize();
+    }
+    b0 = new THREE.Vector3().crossVectors(currT, n0).normalize();
+    normals.push(n0.clone());
+    binormals.push(b0.clone());
+  }
+
+  const ringStride = radialSegs + 1;
+  const vertCount = (tubularSegs + 1) * ringStride;
+  const positions = new Float32Array(vertCount * 3);
+  const uvs = new Float32Array(vertCount * 2);
+  const colors = new Float32Array(vertCount * 3);
+  const indices: number[] = [];
+
+  const arcLen = Math.max(0.2, curve.getLength());
+  const snowCol = new THREE.Color(0xeef3f9);
+  const mossCol = new THREE.Color(0x475436);
+  const baseTmp = new THREE.Color();
+  const dirTmp = new THREE.Vector3();
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const t = i / tubularSegs;
+    const p = pts[i];
+    const n = normals[i];
+    const b = binormals[i];
+    // Slight buttress flare at trunk base
+    const baseFlare = isTrunkOrRoot && t < 0.22 ? Math.pow(1 - t / 0.22, 2.0) * rStart * 0.42 : 0;
+    const radius = Math.max(0.008, THREE.MathUtils.lerp(rStart, rEnd, Math.pow(t, 0.85)) + baseFlare);
+    const vCoord = t * arcLen * 0.9;
+
+    for (let j = 0; j <= radialSegs; j++) {
+      const u = j / radialSegs;
+      const theta = u * Math.PI * 2;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+
+      // Subtle bark fluted irregularity on trunk base
+      const flute = isTrunkOrRoot && t < 0.35 ? 1 + Math.sin(theta * 5) * 0.08 * (1 - t / 0.35) : 1;
+      dirTmp
+        .set(
+          n.x * cosT + b.x * sinT,
+          n.y * cosT + b.y * sinT,
+          n.z * cosT + b.z * sinT,
+        )
+        .normalize();
+
+      const vx = p.x + dirTmp.x * radius * flute;
+      const vy = p.y + dirTmp.y * radius * flute;
+      const vz = p.z + dirTmp.z * radius * flute;
+
+      const idx = i * ringStride + j;
+      positions[idx * 3] = vx;
+      positions[idx * 3 + 1] = vy;
+      positions[idx * 3 + 2] = vz;
+      uvs[idx * 2] = u * (isTrunkOrRoot ? 2 : 1);
+      uvs[idx * 2 + 1] = vCoord;
+
+      // Ground AO, moss near base, slight underside shading, and upper-edge snow ridge
+      const groundAO = vy < 0.65 ? THREE.MathUtils.lerp(0.68, 1.0, THREE.MathUtils.clamp(vy / 0.65, 0, 1)) : 1.0;
+      const underAO = THREE.MathUtils.lerp(0.76, 1.04, THREE.MathUtils.clamp(dirTmp.y * 0.5 + 0.5, 0, 1));
+      const shade = groundAO * underAO;
+      baseTmp.setRGB(shade, shade * 0.99, shade * 0.97);
+
+      if (isTrunkOrRoot && vy < 0.95) {
+        const mossAmt = Math.pow(1 - Math.max(0, vy) / 0.95, 1.6) * 0.24;
+        baseTmp.lerp(mossCol, mossAmt);
+      }
+
+      if (snowAmount > 0.08 && dirTmp.y > 0.22) {
+        // Horizontal branches collect more snow on their top ridge than vertical trunk faces
+        const slopeBias = THREE.MathUtils.clamp((dirTmp.y - 0.22) / 0.55, 0, 1);
+        const snowMask = THREE.MathUtils.clamp(slopeBias * (snowAmount * 1.15), 0, 0.94);
+        baseTmp.lerp(snowCol, snowMask);
+      }
+
+      colors[idx * 3] = baseTmp.r;
+      colors[idx * 3 + 1] = baseTmp.g;
+      colors[idx * 3 + 2] = baseTmp.b;
+    }
+  }
+
+  for (let i = 0; i < tubularSegs; i++) {
+    for (let j = 0; j < radialSegs; j++) {
+      const a = i * ringStride + j;
+      const b = (i + 1) * ringStride + j;
+      const c = (i + 1) * ringStride + (j + 1);
+      const d = i * ringStride + (j + 1);
+      indices.push(a, b, d);
+      indices.push(b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Creates a botanical street tree (v0.9.8) featuring:
+ * - 4-level curved tapered skeletal structure (roots -> trunk -> primary limbs -> secondary branches -> twigs)
+ * - Merged single-draw-call bark mesh with PBR maps, knots/moss & vertex-color top-snow mask
+ * - 3-layer curved botanical foliage cards (inner shadow / mid primary / outer sunlit SSS-edged)
+ * - Distinct seasonal silhouettes (spring sakura, summer dappled green, autumn gradient, winter bare twigs)
+ * - Soft dappled canopy shadow decal & textured seasonal mulch tree pit
  */
 export function createStreetTree(
   season: SeasonMode,
@@ -645,177 +820,520 @@ export function createStreetTree(
   seed: number,
   assets?: {
     bark?: SharedBarkTextures;
+    foliageSets?: StreetTreeFoliageSets;
     foliageCard?: THREE.Texture;
+    winterCards?: THREE.Texture[];
     winterCard?: THREE.Texture;
+    pitSoil?: THREE.Texture;
+    dappledShadow?: THREE.Texture;
     glowTex?: THREE.Texture;
   },
-): {
-  group: THREE.Group;
-  dispose: () => void;
-} {
+  options?: {
+    branchDensity?: number;
+    foliageDensity?: number;
+    wetness?: number;
+  },
+): StreetTreeRig {
   const rng = mulberry32(seed);
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
 
-  // Subtle ground contact AO beneath tree canopy
-  if (assets?.glowTex) {
-    const aoGeo = new THREE.PlaneGeometry(4.2, 4.2);
+  const branchDensity = THREE.MathUtils.clamp(options?.branchDensity ?? 1.0, 0.4, 1.8);
+  const foliageDensity = THREE.MathUtils.clamp(options?.foliageDensity ?? 1.0, 0.3, 1.6);
+  const initWetness = THREE.MathUtils.clamp(options?.wetness ?? 0.0, 0, 1);
+
+  // Soft dappled canopy shadow decal (木漏れ日) resting cleanly on sidewalk
+  let shadowMat: THREE.MeshBasicMaterial | null = null;
+  const baseShadowOpacity =
+    season === 'winter'
+      ? snowAmount > 0.4 ? 0.36 : 0.48
+      : season === 'summer'
+        ? 0.62
+        : season === 'spring'
+          ? 0.48
+          : 0.54;
+  if (assets?.dappledShadow || assets?.glowTex) {
+    const aoSize = season === 'winter' ? 4.4 : 4.9 + rng() * 0.55;
+    const aoGeo = new THREE.PlaneGeometry(aoSize, aoSize);
     aoGeo.rotateX(-Math.PI / 2);
-    const aoMat = new THREE.MeshBasicMaterial({
-      map: assets.glowTex,
-      color: 0x05070a,
+    shadowMat = new THREE.MeshBasicMaterial({
+      map: assets.dappledShadow || assets.glowTex,
+      color: assets.dappledShadow ? 0xffffff : 0x05070a,
       transparent: true,
-      opacity: season === 'winter' ? 0.24 : 0.38,
+      opacity: baseShadowOpacity,
       depthWrite: false,
     });
-    const ao = new THREE.Mesh(aoGeo, aoMat);
-    ao.position.y = 0.009;
+    const ao = new THREE.Mesh(aoGeo, shadowMat);
+    ao.position.y = 0.011;
+    ao.rotation.y = rng() * Math.PI * 2;
     group.add(ao);
-    disposables.push(aoGeo, aoMat);
+    disposables.push(aoGeo, shadowMat);
   }
 
-  // Cast-iron tree pit grate rim & recessed soil
-  const curbGeo = new THREE.BoxGeometry(1.38, 0.06, 1.38);
-  const curbMat = new THREE.MeshStandardMaterial({ color: 0x6f757b, roughness: 0.9, metalness: 0.05 });
-  const curb = new THREE.Mesh(curbGeo, curbMat);
-  curb.position.y = 0.03;
-  curb.receiveShadow = true;
-  group.add(curb);
-  disposables.push(curbGeo, curbMat);
-
-  const soilGeo = new THREE.BoxGeometry(1.18, 0.072, 1.18);
-  const soilMat = new THREE.MeshStandardMaterial({
-    color: snowAmount > 0.38 ? 0xcfd7e0 : 0x382c21,
-    roughness: 0.97,
-    metalness: 0,
+  // Hollow 4-sided stone/concrete tree-pit curb frame around recessed bark-mulch bed
+  const pitSize = 1.56;
+  const curbThick = 0.11;
+  const curbH = 0.072;
+  const curbMat = new THREE.MeshStandardMaterial({
+    color: snowAmount > 0.35 ? 0xaab4be : 0x6f7479,
+    roughness: 0.9,
+    metalness: 0.04,
   });
-  const soil = new THREE.Mesh(soilGeo, soilMat);
-  soil.position.y = 0.034;
+  const horizCurbGeo = new THREE.BoxGeometry(pitSize, curbH, curbThick);
+  const vertCurbGeo = new THREE.BoxGeometry(curbThick, curbH, pitSize - curbThick * 2);
+  const edgeOff = (pitSize - curbThick) * 0.5;
+  for (const s of [-1, 1] as const) {
+    const ch = new THREE.Mesh(horizCurbGeo, curbMat);
+    ch.position.set(0, curbH * 0.5, s * edgeOff);
+    ch.receiveShadow = true;
+    ch.castShadow = true;
+    group.add(ch);
+
+    const cv = new THREE.Mesh(vertCurbGeo, curbMat);
+    cv.position.set(s * edgeOff, curbH * 0.5, 0);
+    cv.receiveShadow = true;
+    cv.castShadow = true;
+    group.add(cv);
+  }
+  disposables.push(horizCurbGeo, vertCurbGeo, curbMat);
+
+  // Thin dark cast-iron inner tree grate collar framing the soil bed
+  const collarGeo = new THREE.BoxGeometry(pitSize - curbThick * 1.9, 0.018, pitSize - curbThick * 1.9);
+  const collarMat = new THREE.MeshStandardMaterial({
+    color: snowAmount > 0.42 ? 0xcfd7e2 : 0x3b2f24,
+    map: assets?.pitSoil || null,
+    roughness: assets?.pitSoil ? 0.94 : 0.97,
+    metalness: 0.0,
+  });
+  const soil = new THREE.Mesh(collarGeo, collarMat);
+  soil.position.y = 0.036;
   soil.receiveShadow = true;
   group.add(soil);
-  disposables.push(soilGeo, soilMat);
+  disposables.push(collarGeo, collarMat);
 
-  // Bark-textured tapered trunk & forked limbs
+  // Bark PBR material with vertex-color AO/moss/top-snow mask
   const barkMat = new THREE.MeshStandardMaterial({
-    color: assets?.bark ? 0xd8cfc6 : 0x523f31,
+    color: assets?.bark ? 0xe6dcd2 : 0x564334,
     map: assets?.bark?.albedo || null,
     normalMap: assets?.bark?.normal || null,
-    roughness: 0.93,
+    normalScale: new THREE.Vector2(1.15, 1.15),
+    roughnessMap: assets?.bark?.roughness || null,
+    roughness: 0.94,
     metalness: 0.01,
+    vertexColors: true,
   });
-  const trunkH = 2.05 + rng() * 0.35;
-  const trunkGeo = new THREE.CylinderGeometry(0.115, 0.21, trunkH, 11);
-  const trunk = new THREE.Mesh(trunkGeo, barkMat);
-  trunk.position.y = trunkH * 0.5 + 0.04;
-  trunk.castShadow = true;
-  trunk.receiveShadow = true;
-  group.add(trunk);
-  disposables.push(barkMat, trunkGeo);
+  disposables.push(barkMat);
 
-  const branchCount = 5;
-  const branchTips: THREE.Vector3[] = [];
-  for (let i = 0; i < branchCount; i++) {
-    const yaw = (i / branchCount) * Math.PI * 2 + (rng() - 0.5) * 0.45;
-    const len = 1.18 + rng() * 0.48;
-    const tilt = 0.56 + rng() * 0.24;
-    const bGeo = new THREE.CylinderGeometry(0.032, 0.082, len, 8);
-    const branch = new THREE.Mesh(bGeo, barkMat);
-    const baseY = trunkH * (0.72 + rng() * 0.14);
-    const dir = new THREE.Vector3(Math.cos(yaw) * Math.sin(tilt), Math.cos(tilt), Math.sin(yaw) * Math.sin(tilt));
-    branch.position.set(dir.x * len * 0.5, baseY + dir.y * len * 0.5, dir.z * len * 0.5);
-    branch.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
-    branch.castShadow = true;
-    group.add(branch);
-    disposables.push(bGeo);
+  // 4-level skeletal branch builder (all merged into one bark mesh per tree for crisp 60fps performance)
+  const branchGeos: THREE.BufferGeometry[] = [];
+  const innerAnchors: Array<{ pos: THREE.Vector3; dir: THREE.Vector3 }> = [];
+  const midAnchors: Array<{ pos: THREE.Vector3; dir: THREE.Vector3 }> = [];
+  const outerAnchors: Array<{ pos: THREE.Vector3; dir: THREE.Vector3 }> = [];
 
-    branchTips.push(new THREE.Vector3(dir.x * len, baseY + dir.y * len, dir.z * len));
+  const trunkH = 2.08 + rng() * 0.46;
+  const leanX = (rng() - 0.5) * 0.24;
+  const leanZ = (rng() - 0.5) * 0.24;
+  const baseRadius = 0.215 + rng() * 0.035;
+  const crownTopRadius = 0.105 + rng() * 0.018;
+
+  const trunkCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.01, 0),
+    new THREE.Vector3(leanX * 0.3, trunkH * 0.36, leanZ * 0.3),
+    new THREE.Vector3(leanX * 0.72 + (rng() - 0.5) * 0.08, trunkH * 0.72, leanZ * 0.72 + (rng() - 0.5) * 0.08),
+    new THREE.Vector3(leanX, trunkH, leanZ),
+  ]);
+  branchGeos.push(buildTaperedBranchGeometry(trunkCurve, 10, 10, baseRadius, crownTopRadius, snowAmount, true));
+
+  // Level 0: Buttress root flares gripping the soil bed
+  const rootCount = 4 + (rng() > 0.45 ? 1 : 0);
+  for (let r = 0; r < rootCount; r++) {
+    const rYaw = (r / rootCount) * Math.PI * 2 + (rng() - 0.5) * 0.38;
+    const rLen = 0.42 + rng() * 0.22;
+    const rCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(Math.cos(rYaw) * baseRadius * 0.55, 0.28 + rng() * 0.12, Math.sin(rYaw) * baseRadius * 0.55),
+      new THREE.Vector3(Math.cos(rYaw) * (baseRadius + rLen * 0.48), 0.10, Math.sin(rYaw) * (baseRadius + rLen * 0.48)),
+      new THREE.Vector3(Math.cos(rYaw) * (baseRadius + rLen), 0.01, Math.sin(rYaw) * (baseRadius + rLen)),
+    ]);
+    branchGeos.push(buildTaperedBranchGeometry(rCurve, 4, 6, 0.072, 0.022, snowAmount, true));
   }
 
-  // Alpha-card canopy layer (zero spheres / icosahedrons!)
-  const cardTex = season === 'winter' ? assets?.winterCard : assets?.foliageCard;
-  if (cardTex) {
-    const cardMat = new THREE.MeshStandardMaterial({
-      map: cardTex,
-      alphaTest: 0.36,
-      roughness: season === 'winter' ? 0.9 : 0.78,
-      metalness: 0.0,
-      side: THREE.DoubleSide,
-    });
-    const depthMat = new THREE.MeshDepthMaterial({
-      depthPacking: THREE.RGBADepthPacking,
-      map: cardTex,
-      alphaTest: 0.4,
-    });
-    const cardGeo = new THREE.PlaneGeometry(1, 1);
-    disposables.push(cardMat, depthMat, cardGeo);
+  // Level 1: Primary scaffold limbs (vase-shaped crown frame)
+  const limbCount = Math.max(4, Math.round((5 + (rng() > 0.42 ? 1 : 0)) * THREE.MathUtils.lerp(0.85, 1.15, branchDensity - 0.4)));
+  const goldenOffset = rng() * Math.PI * 2;
+  const maxLimbCount = Math.min(8, limbCount);
 
-    if (season !== 'winter') {
-      // 1. Staggered slightly tilted horizontal botanical cards (lush 90° top-down silhouette!)
-      const topCardCenters = [
-        { pos: new THREE.Vector3(0, trunkH + 1.55, 0), size: 2.85 },
-        { pos: new THREE.Vector3(0, trunkH + 0.95, 0), size: 3.1 },
-        ...branchTips.map((t) => ({
-          pos: new THREE.Vector3(t.x * 0.95, t.y + 0.25, t.z * 0.95),
-          size: 2.2 + rng() * 0.6,
-        })),
-      ];
+  for (let i = 0; i < maxLimbCount; i++) {
+    const tAttach = 0.66 + (i / maxLimbCount) * 0.30 + (rng() - 0.5) * 0.04;
+    const startPt = trunkCurve.getPoint(THREE.MathUtils.clamp(tAttach, 0.62, 0.99));
+    const yaw = goldenOffset + (i / maxLimbCount) * Math.PI * 2 + (rng() - 0.5) * 0.44;
+    const spreadTilt = 0.58 + rng() * 0.28; // natural wide urban tree spread visible from 90° top-down
+    const limbLen = 1.48 + rng() * 0.52;
 
-      topCardCenters.forEach((tc, idx) => {
-        const mesh = new THREE.Mesh(cardGeo, cardMat);
-        mesh.customDepthMaterial = depthMat;
-        mesh.position.copy(tc.pos);
-        mesh.scale.set(tc.size, tc.size * (0.92 + rng() * 0.16), 1);
-        mesh.rotation.x = -Math.PI * 0.5 + (rng() - 0.5) * 0.42;
-        mesh.rotation.y = (rng() - 0.5) * 0.32;
-        mesh.rotation.z = idx * 1.15 + rng() * Math.PI;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        group.add(mesh);
-      });
+    const dir1 = new THREE.Vector3(
+      Math.cos(yaw) * Math.sin(spreadTilt),
+      Math.cos(spreadTilt),
+      Math.sin(yaw) * Math.sin(spreadTilt),
+    ).normalize();
 
-      // 2. Intersecting vertical/angled cross-bough cards (rich 3D volume at 30°–60° oblique pitch!)
-      const crossCount = 6;
-      for (let i = 0; i < crossCount; i++) {
-        const yaw = (i / crossCount) * Math.PI + (rng() - 0.5) * 0.25;
-        const size = 2.6 + rng() * 0.7;
-        const mesh = new THREE.Mesh(cardGeo, cardMat);
-        mesh.customDepthMaterial = depthMat;
-        mesh.scale.set(size, size * 0.85, 1);
-        mesh.position.set(
-          (rng() - 0.5) * 0.45,
-          trunkH + 0.9 + (rng() - 0.5) * 0.42,
-          (rng() - 0.5) * 0.45,
-        );
-        mesh.rotation.set((rng() - 0.5) * 0.38, yaw, (rng() - 0.5) * 0.25);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        group.add(mesh);
-      }
-    } else {
-      // Winter fine crossed twig & frost sprays
-      for (const tip of branchTips) {
-        const s = 1.9 + rng() * 0.55;
-        const hCard = new THREE.Mesh(cardGeo, cardMat);
-        hCard.customDepthMaterial = depthMat;
-        hCard.scale.set(s, s, 1);
-        hCard.position.copy(tip).add(new THREE.Vector3(0, 0.14, 0));
-        hCard.rotation.set(-Math.PI * 0.5 + (rng() - 0.5) * 0.5, 0, rng() * Math.PI * 2);
-        hCard.castShadow = true;
-        group.add(hCard);
+    const midPt = startPt
+      .clone()
+      .addScaledVector(dir1, limbLen * 0.54)
+      .add(new THREE.Vector3((rng() - 0.5) * 0.14, 0.14 + rng() * 0.12, (rng() - 0.5) * 0.14));
+    const tipPt = startPt
+      .clone()
+      .addScaledVector(dir1, limbLen)
+      .add(new THREE.Vector3((rng() - 0.5) * 0.22, -0.06 + rng() * 0.24, (rng() - 0.5) * 0.22));
 
-        const vCard = new THREE.Mesh(cardGeo, cardMat);
-        vCard.customDepthMaterial = depthMat;
-        vCard.scale.set(s * 0.88, s * 0.88, 1);
-        vCard.position.copy(tip).add(new THREE.Vector3(0, 0.1, 0));
-        vCard.rotation.set((rng() - 0.5) * 0.3, rng() * Math.PI, 0);
-        vCard.castShadow = true;
-        group.add(vCard);
+    const limbCurve = new THREE.CatmullRomCurve3([startPt, midPt, tipPt]);
+    const limbR0 = 0.072 + rng() * 0.018;
+    const limbR1 = 0.032 + rng() * 0.008;
+    branchGeos.push(buildTaperedBranchGeometry(limbCurve, 6, 7, limbR0, limbR1, snowAmount, false));
+
+    // Inner canopy shadow cluster anchored mid-way along primary limb (leaving core gaps!)
+    innerAnchors.push({ pos: limbCurve.getPoint(0.68), dir: dir1.clone() });
+
+    // Level 2: Secondary branches fanning out left/right/upward from each primary limb
+    const secBaseCount = season === 'winter' ? 3 : 2 + (rng() > 0.45 ? 1 : 0);
+    const secCount = Math.max(1, Math.min(4, Math.round(secBaseCount * branchDensity)));
+    for (let s = 0; s < secCount; s++) {
+      const sAttach = s === secCount - 1 ? 0.96 : 0.44 + (s / Math.max(1, secCount - 1)) * 0.44;
+      const sOrigin = limbCurve.getPoint(THREE.MathUtils.clamp(sAttach, 0.35, 0.98));
+      const fanSign = s % 2 === 0 ? 1 : -1;
+      const sYaw = yaw + fanSign * (0.45 + rng() * 0.42) + (rng() - 0.5) * 0.24;
+      const sTilt = 0.68 + rng() * 0.38; // wider horizontal reach for lush top-down & oblique framing
+      const sLen = 0.78 + rng() * 0.46;
+
+      const sDir = new THREE.Vector3(
+        Math.cos(sYaw) * Math.sin(sTilt),
+        Math.cos(sTilt),
+        Math.sin(sYaw) * Math.sin(sTilt),
+      ).normalize();
+
+      const sMid = sOrigin
+        .clone()
+        .addScaledVector(sDir, sLen * 0.55)
+        .add(new THREE.Vector3(0, 0.1 + rng() * 0.12, 0));
+      // Slight graceful outer branch droop
+      const sTip = sOrigin
+        .clone()
+        .addScaledVector(sDir, sLen)
+        .add(new THREE.Vector3(0, -0.05 + rng() * 0.18, 0));
+
+      const sCurve = new THREE.CatmullRomCurve3([sOrigin, sMid, sTip]);
+      branchGeos.push(buildTaperedBranchGeometry(sCurve, 4, 5, 0.032, 0.015, snowAmount, false));
+
+      midAnchors.push({ pos: sTip.clone(), dir: sDir.clone() });
+
+      // Level 3: Fine terminal twigs (prominent in winter & around outer crown edges)
+      const twigBase = season === 'winter' ? 2 + (rng() > 0.35 ? 1 : 0) : 1 + (rng() > 0.5 ? 1 : 0);
+      const twigCount = Math.max(1, Math.min(3, Math.round(twigBase * Math.min(1.45, branchDensity))));
+      for (let tw = 0; tw < twigCount; tw++) {
+        const twOrigin = sCurve.getPoint(tw === 0 ? 0.96 : 0.58 + rng() * 0.32);
+        const twYaw = sYaw + (tw - (twigCount - 1) * 0.5) * (0.62 + rng() * 0.32) + (rng() - 0.5) * 0.28;
+        const twTilt = 0.72 + rng() * 0.52;
+        const twLen = 0.42 + rng() * 0.30;
+        const twDir = new THREE.Vector3(
+          Math.cos(twYaw) * Math.sin(twTilt),
+          Math.cos(twTilt),
+          Math.sin(twYaw) * Math.sin(twTilt),
+        ).normalize();
+        const twTip = twOrigin
+          .clone()
+          .addScaledVector(twDir, twLen)
+          .add(new THREE.Vector3(0, -0.08 + rng() * 0.14, 0));
+        const twCurve = new THREE.CatmullRomCurve3([
+          twOrigin,
+          twOrigin.clone().lerp(twTip, 0.55).add(new THREE.Vector3(0, 0.06, 0)),
+          twTip,
+        ]);
+        branchGeos.push(buildTaperedBranchGeometry(twCurve, 3, 4, 0.016, 0.008, snowAmount, false));
+        outerAnchors.push({ pos: twTip.clone(), dir: twDir.clone() });
       }
     }
   }
 
+  // Merge entire 4-level tree skeleton into ONE single draw call
+  let mergedBarkGeo: THREE.BufferGeometry | null = null;
+  try {
+    mergedBarkGeo = mergeGeometries(branchGeos, false);
+  } catch (err) {
+    console.error('Street tree branch merge failed, rendering unmerged:', err);
+  }
+  if (mergedBarkGeo) {
+    const skeletonMesh = new THREE.Mesh(mergedBarkGeo, barkMat);
+    skeletonMesh.castShadow = true;
+    skeletonMesh.receiveShadow = true;
+    group.add(skeletonMesh);
+    disposables.push(mergedBarkGeo);
+    branchGeos.forEach((g) => g.dispose());
+  } else {
+    branchGeos.forEach((g) => {
+      const m = new THREE.Mesh(g, barkMat);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      group.add(m);
+      disposables.push(g);
+    });
+  }
+
+  // 3-layer curved botanical foliage cards with seasonal SSS backlit sunlit tint & wet roughness response
+  const leafGeo = getCurvedFoliageCardGeo();
+  const sssMaterials: Array<{
+    mat: THREE.MeshStandardMaterial;
+    baseColor: THREE.Color;
+    baseRough: number;
+    sssStrength: number;
+  }> = [];
+
+  const treeHueShift = (rng() - 0.5) * 0.04;
+  const treeValShift = 0.92 + rng() * 0.16;
+
+  if (season !== 'winter') {
+    const fallbackTex = assets?.foliageCard;
+    const pickLayerTex = (layer: 'inner' | 'mid' | 'outer'): THREE.Texture | null => {
+      const list = assets?.foliageSets?.[layer];
+      if (list && list.length > 0) return list[Math.floor(rng() * list.length)];
+      return fallbackTex || null;
+    };
+
+    const layerConfigs: Array<{
+      layer: 'inner' | 'mid' | 'outer';
+      anchors: Array<{ pos: THREE.Vector3; dir: THREE.Vector3 }>;
+      baseSize: number;
+      roughDry: number;
+      roughWet: number;
+      sssBase: number;
+      alphaCut: number;
+      keepProb: number;
+    }> = [
+      {
+        layer: 'inner',
+        anchors: innerAnchors,
+        baseSize: 1.55,
+        roughDry: 0.90,
+        roughWet: 0.56,
+        sssBase: 0.02,
+        alphaCut: 0.42,
+        keepProb: THREE.MathUtils.clamp(0.72 * foliageDensity, 0.25, 1.0),
+      },
+      {
+        layer: 'mid',
+        anchors: midAnchors,
+        baseSize: 1.88,
+        roughDry: 0.74,
+        roughWet: 0.36,
+        sssBase: 0.09,
+        alphaCut: 0.37,
+        keepProb: THREE.MathUtils.clamp(0.88 * foliageDensity, 0.30, 1.0),
+      },
+      {
+        layer: 'outer',
+        anchors: outerAnchors,
+        baseSize: 1.52,
+        roughDry: 0.58,
+        roughWet: 0.24,
+        sssBase: season === 'spring' ? 0.22 : season === 'autumn' ? 0.18 : 0.14,
+        alphaCut: 0.34,
+        keepProb: THREE.MathUtils.clamp(0.76 * foliageDensity, 0.22, 1.0),
+      },
+    ];
+
+    const sssTint =
+      season === 'spring'
+        ? 0xffdbe8
+        : season === 'autumn'
+          ? 0xffb357
+          : 0xaed45d;
+
+    for (const lc of layerConfigs) {
+      const cardTex = pickLayerTex(lc.layer);
+      if (!cardTex) continue;
+
+      const baseCol = new THREE.Color(0xffffff);
+      baseCol.offsetHSL(treeHueShift, 0, (treeValShift - 1) * 0.28);
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: baseCol.clone(),
+        map: cardTex,
+        alphaTest: lc.alphaCut,
+        roughness: lc.roughDry,
+        metalness: 0.0,
+        emissive: new THREE.Color(sssTint),
+        emissiveIntensity: lc.sssBase,
+        side: THREE.DoubleSide,
+      });
+      const depthMat = new THREE.MeshDepthMaterial({
+        depthPacking: THREE.RGBADepthPacking,
+        map: cardTex,
+        alphaTest: lc.alphaCut + 0.04,
+      });
+      disposables.push(mat, depthMat);
+      sssMaterials.push({
+        mat,
+        baseColor: baseCol,
+        baseRough: lc.roughDry,
+        sssStrength: lc.sssBase,
+      });
+
+      const scaleBoost = THREE.MathUtils.lerp(0.8, 1.18, THREE.MathUtils.clamp((foliageDensity - 0.3) / 1.3, 0, 1));
+      lc.anchors.forEach((anc, idx) => {
+        if (rng() > lc.keepProb) return;
+        const size = (lc.baseSize + rng() * 0.45) * scaleBoost;
+        const horiz = new THREE.Mesh(leafGeo, mat);
+        horiz.customDepthMaterial = depthMat;
+        horiz.position.copy(anc.pos).add(
+          new THREE.Vector3((rng() - 0.5) * 0.22, (lc.layer === 'outer' ? 0.06 : 0.02) + rng() * 0.14, (rng() - 0.5) * 0.22),
+        );
+        horiz.scale.set(size, size * (0.88 + rng() * 0.24), size * 0.72);
+        // Slightly tilt outward along branch direction for natural weeping crown & non-flat 90° top-down layering
+        horiz.rotation.set(
+          -Math.PI * 0.5 + (anc.dir.z * 0.32) + (rng() - 0.5) * 0.38,
+          (rng() - 0.5) * 0.34,
+          idx * 1.37 + rng() * Math.PI,
+        );
+        horiz.castShadow = true;
+        horiz.receiveShadow = true;
+        group.add(horiz);
+
+        // Paired angled cross-bough card on mid/outer layers gives rich volume at 30°–60° oblique pitch
+        if (lc.layer !== 'inner' && rng() < (lc.layer === 'mid' ? 0.82 : 0.52) * foliageDensity) {
+          const cross = new THREE.Mesh(leafGeo, mat);
+          cross.customDepthMaterial = depthMat;
+          cross.position.copy(horiz.position).add(new THREE.Vector3(0, -0.14, 0));
+          cross.scale.set(size * 0.88, size * 0.76, size * 0.6);
+          cross.rotation.set(
+            (rng() - 0.5) * 0.55 - 0.15,
+            Math.atan2(anc.dir.x, anc.dir.z) + (rng() - 0.5) * 1.2,
+            (rng() - 0.5) * 0.4,
+          );
+          cross.castShadow = true;
+          cross.receiveShadow = true;
+          group.add(cross);
+        }
+      });
+    }
+
+    // Small airy crown apex tuft on top of mid branch forks (never seals off internal skeleton from 90° view)
+    const apexTex = pickLayerTex('outer');
+    if (apexTex && foliageDensity > 0.55) {
+      const baseCol = new THREE.Color(0xffffff);
+      baseCol.offsetHSL(treeHueShift, 0, (treeValShift - 1) * 0.28);
+      const apexMat = new THREE.MeshStandardMaterial({
+        color: baseCol.clone(),
+        map: apexTex,
+        alphaTest: 0.38,
+        roughness: 0.6,
+        metalness: 0.0,
+        emissive: new THREE.Color(sssTint),
+        emissiveIntensity: season === 'spring' ? 0.2 : 0.12,
+        side: THREE.DoubleSide,
+      });
+      const apexDepth = new THREE.MeshDepthMaterial({
+        depthPacking: THREE.RGBADepthPacking,
+        map: apexTex,
+        alphaTest: 0.42,
+      });
+      disposables.push(apexMat, apexDepth);
+      sssMaterials.push({ mat: apexMat, baseColor: baseCol, baseRough: 0.6, sssStrength: 0.14 });
+
+      const apexSize = (1.65 + rng() * 0.35) * THREE.MathUtils.lerp(0.85, 1.15, Math.min(1, foliageDensity));
+      const apex = new THREE.Mesh(leafGeo, apexMat);
+      apex.customDepthMaterial = apexDepth;
+      apex.position.set(leanX + (rng() - 0.5) * 0.35, trunkH + 1.48 + rng() * 0.25, leanZ + (rng() - 0.5) * 0.35);
+      apex.scale.set(apexSize, apexSize * 0.92, apexSize * 0.8);
+      apex.rotation.set(-Math.PI * 0.5 + (rng() - 0.5) * 0.25, 0, rng() * Math.PI * 2);
+      apex.castShadow = true;
+      apex.receiveShadow = true;
+      group.add(apex);
+    }
+  } else {
+    // Winter: crisp bare 3D skeleton + frosted outer twig spray cards anchored right at twig tips
+    const wCards =
+      assets?.winterCards && assets.winterCards.length > 0
+        ? assets.winterCards
+        : assets?.winterCard
+          ? [assets.winterCard]
+          : [];
+    if (wCards.length > 0) {
+      const wMatList = wCards.map((wt) => {
+        const wm = new THREE.MeshStandardMaterial({
+          color: snowAmount > 0.2 ? 0xf2f6fa : 0xdad2c9,
+          map: wt,
+          alphaTest: 0.38,
+          roughness: snowAmount > 0.2 ? 0.78 : 0.92,
+          metalness: 0.0,
+          side: THREE.DoubleSide,
+        });
+        const wd = new THREE.MeshDepthMaterial({
+          depthPacking: THREE.RGBADepthPacking,
+          map: wt,
+          alphaTest: 0.42,
+        });
+        disposables.push(wm, wd);
+        return { wm, wd };
+      });
+
+      const anchors = [...midAnchors, ...outerAnchors];
+      anchors.forEach((anc) => {
+        if (rng() > THREE.MathUtils.clamp(0.68 * branchDensity, 0.3, 0.95)) return;
+        const pick = wMatList[Math.floor(rng() * wMatList.length)];
+        const s = 1.05 + rng() * 0.45;
+        const hCard = new THREE.Mesh(leafGeo, pick.wm);
+        hCard.customDepthMaterial = pick.wd;
+        hCard.scale.set(s, s, s * 0.55);
+        hCard.position.copy(anc.pos);
+        hCard.rotation.set(-Math.PI * 0.5 + (rng() - 0.5) * 0.45, 0, rng() * Math.PI * 2);
+        hCard.castShadow = true;
+        group.add(hCard);
+
+        if (rng() > 0.45) {
+          const vCard = new THREE.Mesh(leafGeo, pick.wm);
+          vCard.customDepthMaterial = pick.wd;
+          vCard.scale.set(s * 0.85, s * 0.8, s * 0.45);
+          vCard.position.copy(anc.pos);
+          vCard.rotation.set((rng() - 0.5) * 0.35, rng() * Math.PI, 0);
+          vCard.castShadow = true;
+          group.add(vCard);
+        }
+      });
+    }
+  }
+
+  const barkBaseColor = new THREE.Color(assets?.bark ? 0xe6dcd2 : 0x564334);
+  const sssColorTmp = new THREE.Color();
+
+  const setLighting = (sunPower: number, nightMix: number, wetness: number, sunHex: number) => {
+    const w = THREE.MathUtils.clamp(wetness, 0, 1);
+    const sp = THREE.MathUtils.clamp(sunPower, 0, 2.5);
+    const nm = THREE.MathUtils.clamp(nightMix, 0, 1);
+
+    // Bark darkens & gets damper sheen in rain; dries matte otherwise
+    barkMat.color.copy(barkBaseColor).multiplyScalar(THREE.MathUtils.lerp(1.0, 0.66, w));
+    barkMat.roughness = THREE.MathUtils.lerp(0.94, 0.54, w * 0.82);
+
+    // Shadow decal fades naturally at night / pitch black
+    if (shadowMat) {
+      shadowMat.opacity = baseShadowOpacity * THREE.MathUtils.lerp(1.0, 0.14, nm) * Math.min(1, sp * 0.9 + 0.1);
+    }
+
+    // SSS sunlit warm backlit glow + wet leaf darkening/gloss (completely zero when masterBrightness === 0)
+    sssColorTmp.setHex(sunHex);
+    const warmTarget = season === 'spring' ? 0xffd6e6 : season === 'autumn' ? 0xffad4f : 0xb2d85a;
+    sssColorTmp.lerp(new THREE.Color(warmTarget), 0.58);
+
+    for (const entry of sssMaterials) {
+      entry.mat.color.copy(entry.baseColor).multiplyScalar(THREE.MathUtils.lerp(1.0, 0.72, w));
+      entry.mat.roughness = THREE.MathUtils.lerp(entry.baseRough, Math.max(0.22, entry.baseRough * 0.48), w * 0.85);
+      entry.mat.emissive.copy(sssColorTmp);
+      entry.mat.emissiveIntensity = entry.sssStrength * sp * (1 - nm * 0.95) * (1 - w * 0.45);
+    }
+  };
+
+  setLighting(1.0, 0.0, initWetness, 0xfff3d6);
+
   return {
     group,
+    setLighting,
     dispose: () => disposables.forEach((d) => d.dispose()),
   };
 }
@@ -2052,16 +2570,99 @@ function getPedestrianSharedGeometries(): PedestrianSharedGeometries {
  * articulated bent elbows & knees, 3D backpack/tote, smooth 36-segment umbrella, and
  * full texture detail / external texture priority / weather wetness & snow tinting.
  */
+function createFallbackPedestrian(seed: number, startWithUmbrella: boolean): PedestrianRig {
+  const rng = mulberry32(seed);
+  const group = new THREE.Group();
+  const bodyColor = JACKET_COLORS[Math.floor(rng() * JACKET_COLORS.length)];
+  const pantsColor = 0x252a32;
+  const skinColor = 0xdfb999;
+
+  const bodyGeo = new THREE.CylinderGeometry(0.18, 0.2, 0.72, 12);
+  const headGeo = new THREE.SphereGeometry(0.12, 12, 10);
+  const limbGeo = new THREE.CylinderGeometry(0.055, 0.05, 0.68, 8);
+  const armGeo = new THREE.CylinderGeometry(0.042, 0.036, 0.52, 8);
+  const canopyGeo = new THREE.SphereGeometry(0.56, 16, 8, 0, Math.PI * 2, 0, Math.PI * 0.45);
+
+  const coatMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.85 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: pantsColor, roughness: 0.9 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: skinColor, roughness: 0.65 });
+  const canopyMat = new THREE.MeshStandardMaterial({ color: 0x3b4d63, roughness: 0.5, side: THREE.DoubleSide });
+
+  const torso = new THREE.Mesh(bodyGeo, coatMat);
+  torso.position.y = 1.1;
+  group.add(torso);
+
+  const head = new THREE.Mesh(headGeo, skinMat);
+  head.position.y = 1.62;
+  group.add(head);
+
+  const leftLeg = new THREE.Group();
+  leftLeg.position.set(-0.09, 0.72, 0);
+  const ll = new THREE.Mesh(limbGeo, pantsMat);
+  ll.position.y = -0.34;
+  leftLeg.add(ll);
+  group.add(leftLeg);
+
+  const rightLeg = new THREE.Group();
+  rightLeg.position.set(0.09, 0.72, 0);
+  const rl = new THREE.Mesh(limbGeo, pantsMat);
+  rl.position.y = -0.34;
+  rightLeg.add(rl);
+  group.add(rightLeg);
+
+  const leftArm = new THREE.Group();
+  leftArm.position.set(-0.23, 1.38, 0);
+  const la = new THREE.Mesh(armGeo, coatMat);
+  la.position.y = -0.24;
+  leftArm.add(la);
+  group.add(leftArm);
+
+  const rightArm = new THREE.Group();
+  rightArm.position.set(0.23, 1.38, 0);
+  const ra = new THREE.Mesh(armGeo, coatMat);
+  ra.position.y = -0.24;
+  rightArm.add(ra);
+  group.add(rightArm);
+
+  const umbrella = new THREE.Mesh(canopyGeo, canopyMat);
+  umbrella.scale.set(1, 0.55, 1);
+  umbrella.position.set(0.06, 1.78, 0.04);
+  umbrella.visible = startWithUmbrella;
+  group.add(umbrella);
+
+  const disposables = [bodyGeo, headGeo, limbGeo, armGeo, canopyGeo, coatMat, pantsMat, skinMat, canopyMat];
+
+  return {
+    group,
+    leftLeg,
+    rightLeg,
+    leftArm,
+    rightArm,
+    setWalkPhase: (phase: number, walking: boolean) => {
+      const s = walking ? Math.sin(phase) : 0;
+      leftLeg.rotation.x = s * 0.4;
+      rightLeg.rotation.x = -s * 0.4;
+      leftArm.rotation.x = -s * 0.3;
+      rightArm.rotation.x = s * 0.3;
+    },
+    setUmbrellaVisible: (visible: boolean) => {
+      umbrella.visible = visible;
+    },
+    dispose: () => disposables.forEach((d) => d.dispose()),
+  };
+}
+
 export function createPedestrian(
   seed: number,
   glowTex?: THREE.Texture,
   startWithUmbrella = false,
   propTex?: SharedPropTextures,
 ): PedestrianRig {
-  const rng = mulberry32(seed);
-  const geo = getPedestrianSharedGeometries();
-  const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
+  try {
+    const rng = mulberry32(seed);
+    const geo = getPedestrianSharedGeometries();
+    const group = new THREE.Group();
 
   const jacketCol = JACKET_COLORS[Math.floor(rng() * JACKET_COLORS.length)];
   const pantsCol = rng() > 0.45 ? 0x252a32 : 0x45403a;
@@ -2669,18 +3270,29 @@ export function createPedestrian(
     shoeUpperMat.roughness = THREE.MathUtils.lerp(0.58, 0.28, w * 0.75);
   };
 
-  return {
-    group,
-    leftLeg: leftLegRig.legPivot,
-    rightLeg: rightLegRig.legPivot,
-    leftArm: leftArmRig.armPivot,
-    rightArm: rightArmRig.armPivot,
-    setWalkPhase,
-    setUmbrellaVisible,
-    setWeatherSurface,
-    setPose,
-    dispose: () => disposables.forEach((d) => d.dispose()),
-  };
+    return {
+      group,
+      leftLeg: leftLegRig.legPivot,
+      rightLeg: rightLegRig.legPivot,
+      leftArm: leftArmRig.armPivot,
+      rightArm: rightArmRig.armPivot,
+      setWalkPhase,
+      setUmbrellaVisible,
+      setWeatherSurface,
+      setPose,
+      dispose: () => disposables.forEach((d) => d.dispose()),
+    };
+  } catch (err) {
+    console.error('Failed to build detailed pedestrian geometry, using fallback:', err);
+    disposables.forEach((d) => {
+      try {
+        d.dispose();
+      } catch {
+        // Ignore cleanup errors during fallback recovery
+      }
+    });
+    return createFallbackPedestrian(seed, startWithUmbrella);
+  }
 }
 
 export { buildRadialGlowTexture };

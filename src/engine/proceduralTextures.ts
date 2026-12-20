@@ -2364,60 +2364,198 @@ export function buildSignalLensTexture(
   };
 }
 
-/** Realistic vertical furrowed tree bark albedo + normal maps */
+/** 512x512 high-detail furrowed tree bark PBR maps (albedo + normal + roughness) with knots, fissures, moss & rain streaks */
 export function buildBarkTexture(anisotropy: number): {
   albedo: THREE.CanvasTexture;
   normal: THREE.CanvasTexture;
+  roughness: THREE.CanvasTexture;
   dispose: () => void;
 } {
-  const size = 256;
+  const size = 512;
   const rng = mulberry32(31415);
   const [aC, aCtx] = makeCanvas(size, size);
-  const [nC, nCtx] = makeCanvas(size, size);
+  const [hC, hCtx] = makeCanvas(size, size);
+  const [rC, rCtx] = makeCanvas(size, size);
 
-  aCtx.fillStyle = '#4c3b2e';
+  aCtx.fillStyle = '#483a2f';
   aCtx.fillRect(0, 0, size, size);
-  nCtx.fillStyle = 'rgb(128,128,255)';
-  nCtx.fillRect(0, 0, size, size);
+  hCtx.fillStyle = 'rgb(120,120,120)';
+  hCtx.fillRect(0, 0, size, size);
+  rCtx.fillStyle = 'rgb(228,228,228)';
+  rCtx.fillRect(0, 0, size, size);
 
-  for (let i = 0; i < 65; i++) {
-    const x = rng() * size;
-    const w = 3 + rng() * 10;
-    const shade = Math.round(52 + (rng() - 0.5) * 32);
-    aCtx.fillStyle = `rgb(${shade + 14},${shade + 4},${shade - 6})`;
-    aCtx.fillRect(x, 0, w, size);
-
-    nCtx.fillStyle = rng() > 0.5 ? 'rgb(96,128,255)' : 'rgb(160,128,255)';
-    nCtx.fillRect(x, 0, w * 0.4, size);
+  // Subtle vertical rain-streak darkening variation
+  for (let i = 0; i < 36; i++) {
+    const rx = rng() * size;
+    const rw = 8 + rng() * 24;
+    const dark = rng() > 0.45 ? 0.14 : 0.08;
+    const grad = aCtx.createLinearGradient(rx, 0, rx + rw, 0);
+    grad.addColorStop(0, 'rgba(20,16,12,0)');
+    grad.addColorStop(0.5, `rgba(22,18,14,${dark})`);
+    grad.addColorStop(1, 'rgba(20,16,12,0)');
+    aCtx.fillStyle = grad;
+    aCtx.fillRect(rx, 0, rw, size);
   }
-  for (let i = 0; i < 400; i++) {
+
+  // Winding vertical bark ridges & deep dark fissures (seamlessly tile-wrapped)
+  for (let i = 0; i < 92; i++) {
+    const baseX = rng() * size;
+    const ridgeW = 4 + rng() * 14;
+    const shade = Math.round(62 + (rng() - 0.45) * 44);
+    const freq = 0.012 + rng() * 0.018;
+    const phase = rng() * Math.PI * 2;
+    const amp = 4 + rng() * 9;
+
+    const drawRibbon = (ctx: CanvasRenderingContext2D, color: string, width: number, xOff = 0) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let y = -16; y <= size + 16; y += 16) {
+        const x = baseX + xOff + Math.sin(y * freq + phase) * amp;
+        if (y === -16) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+
+    const r = Math.min(180, shade + 16);
+    const g = Math.min(170, shade + 5);
+    const b = Math.min(155, shade - 6);
+    // Raised ridge
+    drawRibbon(aCtx, `rgba(${r},${g},${b},0.68)`, ridgeW);
+    drawRibbon(hCtx, `rgb(${Math.min(245, shade + 115)},${Math.min(245, shade + 115)},${Math.min(245, shade + 115)})`, ridgeW * 0.85);
+    drawRibbon(rCtx, 'rgb(212,212,212)', ridgeW * 0.8);
+
+    // Adjacent fissure crevice
+    const crackOff = (rng() > 0.5 ? 1 : -1) * (ridgeW * 0.56);
+    drawRibbon(aCtx, 'rgba(26,20,15,0.72)', 1.8 + rng() * 3.0, crackOff);
+    drawRibbon(hCtx, 'rgb(28,28,28)', 2.4 + rng() * 3.0, crackOff);
+    drawRibbon(rCtx, 'rgb(248,248,248)', 2.8, crackOff);
+  }
+
+  // Horizontal scaly lenticels & fine bark plate splits
+  for (let i = 0; i < 480; i++) {
     const x = rng() * size;
     const y = rng() * size;
-    aCtx.fillStyle = rng() > 0.5 ? 'rgba(28,22,16,0.38)' : 'rgba(130,118,98,0.22)';
-    aCtx.fillRect(x, y, 2 + rng() * 3, 10 + rng() * 28);
+    const horiz = rng() > 0.72;
+    if (horiz) {
+      const len = 8 + rng() * 24;
+      aCtx.fillStyle = rng() > 0.4 ? 'rgba(132,118,98,0.28)' : 'rgba(22,16,12,0.42)';
+      aCtx.fillRect(x, y, len, 1.5 + rng() * 1.5);
+      hCtx.fillStyle = 'rgb(70,70,70)';
+      hCtx.fillRect(x, y, len, 2);
+    } else {
+      aCtx.fillStyle = rng() > 0.48 ? 'rgba(22,17,12,0.36)' : 'rgba(138,124,104,0.2)';
+      aCtx.fillRect(x, y, 2 + rng() * 3, 12 + rng() * 34);
+    }
   }
+
+  // Organic wood knots / branch scars
+  for (let k = 0; k < 6; k++) {
+    const kx = 48 + rng() * (size - 96);
+    const ky = 48 + rng() * (size - 96);
+    const rx = 10 + rng() * 12;
+    const ry = 14 + rng() * 18;
+    const kg = aCtx.createRadialGradient(kx, ky, 2, kx, ky, ry);
+    kg.addColorStop(0, 'rgba(24,18,13,0.85)');
+    kg.addColorStop(0.55, 'rgba(66,51,38,0.72)');
+    kg.addColorStop(1, 'rgba(72,58,47,0)');
+    aCtx.fillStyle = kg;
+    aCtx.beginPath();
+    aCtx.ellipse(kx, ky, rx, ry, (rng() - 0.5) * 0.25, 0, Math.PI * 2);
+    aCtx.fill();
+
+    hCtx.strokeStyle = 'rgb(215,215,215)';
+    hCtx.lineWidth = 3;
+    hCtx.beginPath();
+    hCtx.ellipse(kx, ky, rx * 0.85, ry * 0.85, 0, 0, Math.PI * 2);
+    hCtx.stroke();
+    hCtx.fillStyle = 'rgb(40,40,40)';
+    hCtx.beginPath();
+    hCtx.ellipse(kx, ky, rx * 0.45, ry * 0.45, 0, 0, Math.PI * 2);
+    hCtx.fill();
+  }
+
+  // Subtle damp moss / lichen patches clinging in bark crevices
+  for (let m = 0; m < 44; m++) {
+    const mx = rng() * size;
+    const my = rng() * size;
+    const mr = 6 + rng() * 16;
+    const isMoss = rng() > 0.35;
+    const mg = aCtx.createRadialGradient(mx, my, 1, mx, my, mr);
+    if (isMoss) {
+      mg.addColorStop(0, `rgba(68,84,48,${0.26 + rng() * 0.22})`);
+      mg.addColorStop(1, 'rgba(68,84,48,0)');
+    } else {
+      mg.addColorStop(0, `rgba(138,144,122,${0.20 + rng() * 0.16})`);
+      mg.addColorStop(1, 'rgba(138,144,122,0)');
+    }
+    aCtx.fillStyle = mg;
+    aCtx.beginPath();
+    aCtx.ellipse(mx, my, mr * (0.7 + rng() * 0.6), mr * (1.0 + rng() * 0.6), 0, 0, Math.PI * 2);
+    aCtx.fill();
+    rCtx.fillStyle = 'rgba(242,242,242,0.5)';
+    rCtx.beginPath();
+    rCtx.arc(mx, my, mr * 0.7, 0, Math.PI * 2);
+    rCtx.fill();
+  }
+
+  // Convert height canvas to crisp tangent-space normal map via Sobel differences
+  const hData = hCtx.getImageData(0, 0, size, size).data;
+  const [nC, nCtx] = makeCanvas(size, size);
+  const nImg = nCtx.createImageData(size, size);
+  const strength = 2.6;
+  const sampleH = (x: number, y: number) => {
+    const wx = ((x % size) + size) % size;
+    const wy = ((y % size) + size) % size;
+    return hData[(wy * size + wx) * 4] / 255;
+  };
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (sampleH(x + 1, y) - sampleH(x - 1, y)) * strength;
+      const dy = (sampleH(x, y + 1) - sampleH(x, y - 1)) * strength;
+      const nx = -dx;
+      const ny = -dy;
+      const nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      const idx = (y * size + x) * 4;
+      nImg.data[idx] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
+      nImg.data[idx + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
+      nImg.data[idx + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
+      nImg.data[idx + 3] = 255;
+    }
+  }
+  nCtx.putImageData(nImg, 0, 0);
 
   const albedo = configureTexture(aC, true, anisotropy, 1, 2);
   const normal = configureTexture(nC, false, anisotropy, 1, 2);
+  const roughness = configureTexture(rC, false, anisotropy, 1, 2);
   return {
     albedo,
     normal,
+    roughness,
     dispose: () => {
       albedo.dispose();
       normal.dispose();
+      roughness.dispose();
     },
   };
 }
 
+export type FoliageLayerKind = 'inner' | 'mid' | 'outer';
+
 /**
- * Generates a 512×512 high-detail botanical foliage bough alpha card for street trees.
- * Renders real twigs, overlapping leaf blades with inner core AO shading, and seasonal blossoms/colors.
+ * Generates a 512x512 high-detail botanical foliage bough alpha card for street trees.
+ * Supports 3 distinct crown layers (inner shadow leaf, mid primary leaf, outer sunlit SSS-edged leaf)
+ * with realistic internal twigs, midrib/lateral leaf veins, blossoms, and seasonal snow dusting.
  */
 export function buildFoliageClusterTexture(
   season: SeasonMode,
   seed: number,
   snowAmount: number,
   anisotropy: number,
+  layer: FoliageLayerKind = 'mid',
 ): THREE.CanvasTexture {
   const size = 512;
   const cx = size * 0.5;
@@ -2426,95 +2564,212 @@ export function buildFoliageClusterTexture(
   const [c, ctx] = makeCanvas(size, size);
   ctx.clearRect(0, 0, size, size);
 
-  const palettes: Record<Exclude<SeasonMode, 'winter'>, string[]> = {
-    spring: ['#e89eb3', '#f5c2d1', '#f9dce6', '#72995b', '#93b572'],
-    summer: ['#254b27', '#2f5f30', '#3d7438', '#4f8944', '#659950'],
-    autumn: ['#8c2b1b', '#b84220', '#d67422', '#e0a52c', '#6e2318'],
+  const palettes: Record<Exclude<SeasonMode, 'winter'>, Record<FoliageLayerKind, string[]>> = {
+    spring: {
+      inner: ['#c9879e', '#d9a4b7', '#5a7e4a', '#6d9158'],
+      mid: ['#eaabc0', '#f4c7d6', '#f9dde7', '#789e5d', '#93b673'],
+      outer: ['#f7d0df', '#fce7ef', '#fff2f6', '#9ec574', '#b4d685'],
+    },
+    summer: {
+      inner: ['#1d3b20', '#244726', '#2b522c', '#204224'],
+      mid: ['#2b592c', '#376c35', '#467e3e', '#569047', '#3f7236'],
+      outer: ['#4a823b', '#5e9945', '#73ab4e', '#86ba5a', '#689e48'],
+    },
+    autumn: {
+      inner: ['#5c1f16', '#722719', '#8a351e', '#5f2b18'],
+      mid: ['#962f1c', '#bc4820', '#d87622', '#e0a22e', '#b5561e'],
+      outer: ['#cc4c22', '#e37e26', '#f0b133', '#f5c94d', '#d96324'],
+    },
   };
-  const pal = season === 'winter' ? ['#3d4045'] : palettes[season];
+  const pal = season === 'winter' ? ['#3d4045'] : palettes[season][layer];
 
-  // Subtle branching twig skeleton inside cluster
-  ctx.strokeStyle = 'rgba(54, 41, 30, 0.85)';
+  // Visible fine branching twig skeleton inside cluster (reveals true structure from 90° top-down)
+  const twigCount = layer === 'inner' ? 11 : layer === 'mid' ? 13 : 9;
   ctx.lineCap = 'round';
-  for (let t = 0; t < 12; t++) {
-    const ang = (t / 12) * Math.PI * 2 + (rng() - 0.5) * 0.3;
-    const len = 95 + rng() * 115;
-    ctx.lineWidth = 3 + rng() * 3.5;
+  for (let t = 0; t < twigCount; t++) {
+    const ang = (t / twigCount) * Math.PI * 2 + (rng() - 0.5) * 0.42;
+    const len = (layer === 'outer' ? 110 : 88) + rng() * 112;
+    ctx.strokeStyle = season === 'spring' ? 'rgba(66,46,42,0.88)' : 'rgba(52,40,30,0.86)';
+    ctx.lineWidth = (layer === 'inner' ? 4.2 : 2.8) + rng() * 2.8;
+    const mx = cx + Math.cos(ang + (rng() - 0.5) * 0.25) * len * 0.55;
+    const my = cy + Math.sin(ang + (rng() - 0.5) * 0.25) * len * 0.55;
+    const ex = cx + Math.cos(ang) * len;
+    const ey = cy + Math.sin(ang) * len;
     ctx.beginPath();
     ctx.moveTo(cx, cy);
-    ctx.quadraticCurveTo(
-      cx + Math.cos(ang + 0.15) * len * 0.55,
-      cy + Math.sin(ang + 0.15) * len * 0.55,
-      cx + Math.cos(ang) * len,
-      cy + Math.sin(ang) * len,
-    );
+    ctx.quadraticCurveTo(mx, my, ex, ey);
     ctx.stroke();
+
+    // Fine fork twig off main spoke
+    if (rng() > 0.25) {
+      const fAng = ang + (rng() > 0.5 ? 1 : -1) * (0.42 + rng() * 0.35);
+      const fLen = len * (0.34 + rng() * 0.22);
+      ctx.lineWidth = Math.max(1.4, ctx.lineWidth * 0.58);
+      ctx.beginPath();
+      ctx.moveTo(mx, my);
+      ctx.lineTo(mx + Math.cos(fAng) * fLen, my + Math.sin(fAng) * fLen);
+      ctx.stroke();
+    }
   }
 
-  // Layered botanical leaf blades / cherry blossoms (inner darker -> outer sunlit)
-  const leafCount = season === 'spring' ? 190 : 165;
-  for (let i = 0; i < leafCount; i++) {
-    const r = Math.pow(rng(), 0.62) * (size * 0.43);
+  // Asymmetric natural sub-clump centers (breaks circular stamp feel!)
+  const subClusters: Array<{ x: number; y: number; r: number }> = [];
+  const subCount = layer === 'outer' ? 5 : 4;
+  for (let s = 0; s < subCount; s++) {
+    const a = (s / subCount) * Math.PI * 2 + rng() * 0.85;
+    const dist = (layer === 'outer' ? 66 : 48) + rng() * 54;
+    subClusters.push({
+      x: cx + Math.cos(a) * dist,
+      y: cy + Math.sin(a) * dist,
+      r: 82 + rng() * 56,
+    });
+  }
+
+  const baseCount =
+    season === 'spring'
+      ? layer === 'inner'
+        ? 135
+        : layer === 'mid'
+          ? 168
+          : 132
+      : season === 'autumn'
+        ? layer === 'inner'
+          ? 122
+          : layer === 'mid'
+            ? 148
+            : 112
+        : layer === 'inner'
+          ? 140
+          : layer === 'mid'
+            ? 166
+            : 124;
+
+  // Inner darker -> outer sunlit gradient with slight warm SSS edge lift on outer layer
+  for (let i = 0; i < baseCount; i++) {
+    const sc = subClusters[Math.floor(rng() * subClusters.length)];
+    const r = Math.pow(rng(), layer === 'outer' ? 0.55 : 0.65) * sc.r;
     const ang = rng() * Math.PI * 2;
-    const lx = cx + Math.cos(ang) * r;
-    const ly = cy + Math.sin(ang) * r;
-    const rot = ang + (rng() - 0.5) * 1.6;
-    const coreDark = THREE.MathUtils.clamp(0.56 + (r / (size * 0.44)) * 0.52, 0.55, 1.08);
+    const lx = sc.x + Math.cos(ang) * r;
+    const ly = sc.y + Math.sin(ang) * r;
+    const distFromCenter = Math.hypot(lx - cx, ly - cy);
+    if (distFromCenter > size * 0.455) continue;
+
+    // Slight radial gap near absolute core so 3D twigs peek through from 90° top-down
+    if (layer !== 'inner' && distFromCenter < 22 && rng() > 0.35) continue;
+
+    const rot = Math.atan2(ly - cx, lx - cy) + (rng() - 0.5) * 1.65;
+    const radialNorm = distFromCenter / (size * 0.44);
+    const coreDark =
+      layer === 'inner'
+        ? THREE.MathUtils.clamp(0.62 + radialNorm * 0.28, 0.58, 0.92)
+        : layer === 'mid'
+          ? THREE.MathUtils.clamp(0.76 + radialNorm * 0.30, 0.72, 1.08)
+          : THREE.MathUtils.clamp(0.92 + radialNorm * 0.22, 0.88, 1.16);
 
     const baseHex = pal[Math.floor(rng() * pal.length)];
     const col = new THREE.Color(baseHex).multiplyScalar(coreDark);
+    if (layer === 'outer' && radialNorm > 0.55) {
+      // Subtle warm sunlit SSS rim shift
+      col.lerp(new THREE.Color(season === 'spring' ? 0xfff5e8 : 0xf2de88), 0.14);
+    }
+
     ctx.save();
     ctx.translate(lx, ly);
     ctx.rotate(rot);
 
-    if (season === 'spring' && rng() > 0.28) {
-      // 5-petal sakura blossom silhouette
-      const pr = 9 + rng() * 9;
+    const blossomChance = season === 'spring' ? (layer === 'inner' ? 0.62 : 0.78) : 0;
+    if (season === 'spring' && rng() < blossomChance) {
+      // Delicate 5-petal notched cherry blossom
+      const pr = (layer === 'outer' ? 11 : 9.5) + rng() * 9.5;
       ctx.fillStyle = `#${col.getHexString()}`;
       for (let p = 0; p < 5; p++) {
         const pa = (p / 5) * Math.PI * 2;
         ctx.beginPath();
-        ctx.ellipse(Math.cos(pa) * pr * 0.68, Math.sin(pa) * pr * 0.68, pr * 0.56, pr * 0.42, pa, 0, Math.PI * 2);
+        ctx.ellipse(
+          Math.cos(pa) * pr * 0.68,
+          Math.sin(pa) * pr * 0.68,
+          pr * 0.56,
+          pr * 0.40,
+          pa,
+          0,
+          Math.PI * 2,
+        );
         ctx.fill();
       }
-      ctx.fillStyle = '#d47c96';
+      ctx.fillStyle = '#cf6c88';
       ctx.beginPath();
-      ctx.arc(0, 0, pr * 0.22, 0, Math.PI * 2);
+      ctx.arc(0, 0, pr * 0.20, 0, Math.PI * 2);
+      ctx.fill();
+      // Tiny pale stamens
+      ctx.fillStyle = '#f8e6b4';
+      for (let st = 0; st < 4; st++) {
+        const sa = st * Math.PI * 0.5 + 0.3;
+        ctx.fillRect(Math.cos(sa) * pr * 0.22 - 1, Math.sin(sa) * pr * 0.22 - 1, 2, 2);
+      }
+    } else if (season === 'autumn' && rng() > 0.55) {
+      // Subtle lobed maple-like silhouette for authentic Japanese autumn depth
+      const ml = 18 + rng() * 19;
+      ctx.fillStyle = `#${col.getHexString()}`;
+      ctx.beginPath();
+      ctx.moveTo(-ml * 0.35, 0);
+      ctx.lineTo(-ml * 0.1, -ml * 0.42);
+      ctx.lineTo(ml * 0.12, -ml * 0.22);
+      ctx.lineTo(ml * 0.28, -ml * 0.58);
+      ctx.lineTo(ml * 0.42, -ml * 0.14);
+      ctx.lineTo(ml * 0.85, 0);
+      ctx.lineTo(ml * 0.42, ml * 0.14);
+      ctx.lineTo(ml * 0.28, ml * 0.58);
+      ctx.lineTo(ml * 0.12, ml * 0.22);
+      ctx.lineTo(-ml * 0.1, ml * 0.42);
+      ctx.closePath();
       ctx.fill();
     } else {
-      // Pointed botanical leaf blade with central midrib vein
-      const lLen = 19 + rng() * 20;
-      const lWid = 9 + rng() * 9;
+      // Pointed botanical leaf blade with central midrib + subtle lateral veins
+      const lLen = (layer === 'outer' ? 21 : 19) + rng() * 20;
+      const lWid = 9 + rng() * 8.5;
       ctx.fillStyle = `#${col.getHexString()}`;
       ctx.beginPath();
       ctx.moveTo(-lLen * 0.5, 0);
-      ctx.quadraticCurveTo(0, -lWid, lLen * 0.5, 0);
+      ctx.quadraticCurveTo(0, -lWid, lLen * 0.52, 0);
       ctx.quadraticCurveTo(0, lWid, -lLen * 0.5, 0);
       ctx.closePath();
       ctx.fill();
 
-      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
-      ctx.lineWidth = 1.1;
+      // Sunlit leaf margin sheen on outer layer
+      if (layer === 'outer') {
+        ctx.strokeStyle = 'rgba(255,248,210,0.22)';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+      }
+
+      // Midrib + tiny angled veins
+      ctx.strokeStyle = layer === 'inner' ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,235,0.18)';
+      ctx.lineWidth = 1.0;
       ctx.beginPath();
       ctx.moveTo(-lLen * 0.42, 0);
       ctx.lineTo(lLen * 0.42, 0);
+      ctx.moveTo(-lLen * 0.08, 0);
+      ctx.lineTo(lLen * 0.06, -lWid * 0.55);
+      ctx.moveTo(-lLen * 0.08, 0);
+      ctx.lineTo(lLen * 0.06, lWid * 0.55);
       ctx.stroke();
     }
     ctx.restore();
   }
 
-  // Soft snow dusting clinging to outer leaf clusters when snowAmount > 0.14
-  if (snowAmount > 0.14) {
-    const sCount = Math.round(snowAmount * 68);
+  // Soft snow dusting adhering to upper crests on mid & outer layers when snowAmount > 0.12
+  if (snowAmount > 0.12 && layer !== 'inner') {
+    const sCount = Math.round(snowAmount * (layer === 'outer' ? 84 : 42));
     for (let s = 0; s < sCount; s++) {
-      const r = Math.pow(rng(), 0.7) * (size * 0.39);
+      const sc = subClusters[Math.floor(rng() * subClusters.length)];
+      const r = Math.pow(rng(), 0.7) * sc.r * 0.92;
       const ang = rng() * Math.PI * 2;
-      const sx = cx + Math.cos(ang) * r;
-      const sy = cy + Math.sin(ang) * r;
-      const sr = 12 + rng() * (22 * snowAmount);
+      const sx = sc.x + Math.cos(ang) * r;
+      const sy = sc.y + Math.sin(ang) * r;
+      const sr = 10 + rng() * (22 * snowAmount);
       const sg = ctx.createRadialGradient(sx, sy, 1, sx, sy, sr);
-      sg.addColorStop(0, `rgba(240,245,250,${Math.min(0.88, snowAmount * 0.9)})`);
-      sg.addColorStop(1, 'rgba(240,245,250,0)');
+      sg.addColorStop(0, `rgba(240,245,252,${Math.min(0.92, snowAmount * 0.94)})`);
+      sg.addColorStop(1, 'rgba(240,245,252,0)');
       ctx.fillStyle = sg;
       ctx.beginPath();
       ctx.arc(sx, sy, sr, 0, Math.PI * 2);
@@ -2525,44 +2780,270 @@ export function buildFoliageClusterTexture(
   return configureTexture(c, true, anisotropy, 1, 1, THREE.ClampToEdgeWrapping);
 }
 
-/** 512×512 fine winter bare twig spray alpha card with optional frost/snow ridges */
-export function buildWinterBranchTexture(snowAmount: number, anisotropy: number): THREE.CanvasTexture {
+/** 512x512 fine winter bare twig spray alpha card with buds & upper-edge frost/snow ridges */
+export function buildWinterBranchTexture(
+  snowAmount: number,
+  anisotropy: number,
+  seed = 71042,
+): THREE.CanvasTexture {
   const size = 512;
-  const rng = mulberry32(71042);
+  const rng = mulberry32(seed);
   const [c, ctx] = makeCanvas(size, size);
   ctx.clearRect(0, 0, size, size);
   ctx.lineCap = 'round';
 
   const drawBranch = (x: number, y: number, len: number, angle: number, width: number, depth: number) => {
-    if (depth <= 0 || len < 10) return;
+    if (depth <= 0 || len < 9) return;
+    const mx = x + Math.cos(angle + (rng() - 0.5) * 0.16) * len * 0.55;
+    const my = y + Math.sin(angle + (rng() - 0.5) * 0.16) * len * 0.55;
     const x2 = x + Math.cos(angle) * len;
     const y2 = y + Math.sin(angle) * len;
-    ctx.strokeStyle = depth > 2 ? '#3e3229' : '#53463c';
+    ctx.strokeStyle = depth >= 3 ? '#3b2e25' : depth === 2 ? '#4d4035' : '#615347';
     ctx.lineWidth = width;
     ctx.beginPath();
     ctx.moveTo(x, y);
-    ctx.lineTo(x2, y2);
+    ctx.quadraticCurveTo(mx, my, x2, y2);
     ctx.stroke();
 
-    if (snowAmount > 0.12 && depth <= 3) {
-      ctx.strokeStyle = `rgba(238,244,250,${Math.min(0.9, snowAmount * 0.95)})`;
-      ctx.lineWidth = Math.max(1.2, width * 0.65);
+    // Subtle upper-edge snow ridge clinging to dormant winter twigs
+    if (snowAmount > 0.10 && depth <= 3) {
+      ctx.strokeStyle = `rgba(238,244,252,${Math.min(0.92, snowAmount * 0.96)})`;
+      ctx.lineWidth = Math.max(1.4, width * 0.72);
       ctx.beginPath();
-      ctx.moveTo(x, y - 1.5);
-      ctx.lineTo(x2, y2 - 1.5);
+      ctx.moveTo(x, y - 1.6);
+      ctx.quadraticCurveTo(mx, my - 1.6, x2, y2 - 1.6);
       ctx.stroke();
     }
 
-    const forks = depth > 2 ? 2 : 2 + (rng() > 0.55 ? 1 : 0);
+    // Tiny dried buds near outer forks
+    if (depth === 1 && rng() > 0.45) {
+      ctx.fillStyle = snowAmount > 0.25 ? '#dde6f0' : '#4a3a30';
+      ctx.beginPath();
+      ctx.arc(x2, y2, 2.2 + rng() * 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const forks = depth > 2 ? 2 : 2 + (rng() > 0.48 ? 1 : 0);
     for (let i = 0; i < forks; i++) {
-      const spread = (i - (forks - 1) * 0.5) * (0.48 + rng() * 0.25) + (rng() - 0.5) * 0.2;
-      drawBranch(x2, y2, len * (0.64 + rng() * 0.16), angle + spread, width * 0.66, depth - 1);
+      const spread = (i - (forks - 1) * 0.5) * (0.46 + rng() * 0.28) + (rng() - 0.5) * 0.22;
+      drawBranch(x2, y2, len * (0.64 + rng() * 0.17), angle + spread, width * 0.65, depth - 1);
     }
   };
 
-  for (let b = 0; b < 6; b++) {
-    const baseAngle = (b / 6) * Math.PI * 2 + (rng() - 0.5) * 0.3;
-    drawBranch(size * 0.5, size * 0.5, 68 + rng() * 20, baseAngle, 5.5, 4);
+  const mainSpokes = 6 + (seed % 2);
+  for (let b = 0; b < mainSpokes; b++) {
+    const baseAngle = (b / mainSpokes) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    drawBranch(size * 0.5, size * 0.5, 62 + rng() * 24, baseAngle, 6.2, 4);
+  }
+
+  return configureTexture(c, true, anisotropy, 1, 1, THREE.ClampToEdgeWrapping);
+}
+
+/** 512x512 granular bark-chip mulch & tree-pit soil with seasonal petals / fallen leaves / snow rim */
+export function buildTreePitSoilTexture(
+  season: SeasonMode,
+  snowAmount: number,
+  wetness: number,
+  anisotropy: number,
+): THREE.CanvasTexture {
+  const size = 512;
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const rng = mulberry32(94821);
+  const [c, ctx] = makeCanvas(size, size);
+
+  const wetDark = THREE.MathUtils.lerp(1.0, 0.56, wetness);
+  const baseR = Math.round(62 * wetDark);
+  const baseG = Math.round(48 * wetDark);
+  const baseB = Math.round(35 * wetDark);
+  ctx.fillStyle = `rgb(${baseR},${baseG},${baseB})`;
+  ctx.fillRect(0, 0, size, size);
+
+  // Dark soil granules & bark mulch chips
+  for (let i = 0; i < 1400; i++) {
+    const x = rng() * size;
+    const y = rng() * size;
+    const chip = rng() > 0.72;
+    const lum = 0.65 + rng() * 0.7;
+    if (chip) {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(rng() * Math.PI);
+      ctx.fillStyle = `rgb(${Math.round(baseR * lum * 1.2)},${Math.round(baseG * lum * 1.1)},${Math.round(baseB * lum * 0.95)})`;
+      ctx.fillRect(-5, -2, 8 + rng() * 9, 2.5 + rng() * 3.5);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = `rgba(${Math.round(baseR * lum)},${Math.round(baseG * lum)},${Math.round(baseB * lum)},0.85)`;
+      ctx.beginPath();
+      ctx.arc(x, y, 1.5 + rng() * 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Root-zone ambient occlusion around center trunk base
+  const rootAO = ctx.createRadialGradient(cx, cy, 12, cx, cy, size * 0.36);
+  rootAO.addColorStop(0, 'rgba(10,8,6,0.58)');
+  rootAO.addColorStop(1, 'rgba(10,8,6,0)');
+  ctx.fillStyle = rootAO;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle rim shadow inside concrete curb frame
+  const edgeAO = ctx.createRadialGradient(cx, cy, size * 0.32, cx, cy, size * 0.62);
+  edgeAO.addColorStop(0, 'rgba(10,8,6,0)');
+  edgeAO.addColorStop(1, 'rgba(8,6,4,0.48)');
+  ctx.fillStyle = edgeAO;
+  ctx.fillRect(0, 0, size, size);
+
+  // Seasonal fallen debris (spring sakura petals / autumn fallen leaves)
+  if (season === 'spring' && snowAmount < 0.45) {
+    for (let p = 0; p < 160; p++) {
+      const px = rng() * size;
+      const py = rng() * size;
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(rng() * Math.PI * 2);
+      ctx.fillStyle = rng() > 0.35 ? 'rgba(246,204,218,0.86)' : 'rgba(255,232,240,0.82)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 3.2 + rng() * 2.5, 1.8 + rng() * 1.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  } else if (season === 'autumn' && snowAmount < 0.45) {
+    const autCols = ['#9e351c', '#c85922', '#df8e26', '#d8ae32', '#6b2919'];
+    for (let p = 0; p < 145; p++) {
+      const px = rng() * size;
+      const py = rng() * size;
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(rng() * Math.PI * 2);
+      ctx.fillStyle = autCols[Math.floor(rng() * autCols.length)];
+      ctx.beginPath();
+      ctx.moveTo(-6, 0);
+      ctx.quadraticCurveTo(0, -4, 7, 0);
+      ctx.quadraticCurveTo(0, 4, -6, 0);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Snow accumulation rim & drifts across soil surface
+  if (snowAmount > 0.08) {
+    const snAlpha = Math.min(0.95, snowAmount * 1.05);
+    const drifts = Math.round(snowAmount * 52);
+    for (let s = 0; s < drifts; s++) {
+      const sx = rng() * size;
+      const sy = rng() * size;
+      const edgeBias = Math.max(Math.abs(sx - cx), Math.abs(sy - cy)) / (size * 0.5);
+      if (snowAmount < 0.5 && edgeBias < 0.35 && rng() > 0.25) continue;
+      const sr = 24 + rng() * (64 * snowAmount);
+      const sg = ctx.createRadialGradient(sx, sy, 2, sx, sy, sr);
+      sg.addColorStop(0, `rgba(232,239,248,${snAlpha * (0.65 + rng() * 0.35)})`);
+      sg.addColorStop(1, 'rgba(232,239,248,0)');
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  return configureTexture(c, true, anisotropy, 1, 1, THREE.ClampToEdgeWrapping);
+}
+
+/** 512x512 soft mottled dappled canopy shadow decal matching seasonal foliage density */
+export function buildTreeDappledShadowTexture(
+  season: SeasonMode,
+  anisotropy: number,
+): THREE.CanvasTexture {
+  const size = 512;
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const rng = mulberry32(season === 'winter' ? 5011 : season === 'spring' ? 5022 : season === 'autumn' ? 5033 : 5044);
+  const [c, ctx] = makeCanvas(size, size);
+  ctx.clearRect(0, 0, size, size);
+
+  if (season === 'winter') {
+    // Delicate web of bare branch shadows on sidewalk
+    const drawRay = (x: number, y: number, len: number, ang: number, w: number, depth: number) => {
+      if (depth <= 0 || len < 14) return;
+      const x2 = x + Math.cos(ang) * len;
+      const y2 = y + Math.sin(ang) * len;
+      ctx.strokeStyle = `rgba(6,8,12,${0.26 - (4 - depth) * 0.04})`;
+      ctx.lineWidth = w;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      drawRay(x2, y2, len * 0.68, ang - 0.34 - rng() * 0.2, w * 0.65, depth - 1);
+      drawRay(x2, y2, len * 0.68, ang + 0.34 + rng() * 0.2, w * 0.65, depth - 1);
+    };
+    for (let i = 0; i < 6; i++) {
+      drawRay(cx, cy, 86 + rng() * 26, (i / 6) * Math.PI * 2 + (rng() - 0.5) * 0.3, 10, 4);
+    }
+    const baseG = ctx.createRadialGradient(cx, cy, 10, cx, cy, size * 0.44);
+    baseG.addColorStop(0, 'rgba(6,8,12,0.38)');
+    baseG.addColorStop(1, 'rgba(6,8,12,0)');
+    ctx.fillStyle = baseG;
+    ctx.beginPath();
+    ctx.arc(cx, cy, size * 0.44, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Layered soft canopy shadow lobes
+    const baseOpacity = season === 'summer' ? 0.52 : season === 'spring' ? 0.38 : 0.42;
+    const baseG = ctx.createRadialGradient(cx, cy, 12, cx, cy, size * 0.46);
+    baseG.addColorStop(0, `rgba(4,7,10,${baseOpacity})`);
+    baseG.addColorStop(0.58, `rgba(4,7,10,${baseOpacity * 0.72})`);
+    baseG.addColorStop(1, 'rgba(4,7,10,0)');
+    ctx.fillStyle = baseG;
+    ctx.beginPath();
+    ctx.arc(cx, cy, size * 0.46, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Soft leaf-cluster outer scallops
+    for (let i = 0; i < 28; i++) {
+      const a = rng() * Math.PI * 2;
+      const dist = 42 + rng() * 118;
+      const sr = 28 + rng() * 44;
+      const lg = ctx.createRadialGradient(
+        cx + Math.cos(a) * dist,
+        cy + Math.sin(a) * dist,
+        2,
+        cx + Math.cos(a) * dist,
+        cy + Math.sin(a) * dist,
+        sr,
+      );
+      lg.addColorStop(0, `rgba(4,7,10,${0.26 + rng() * 0.16})`);
+      lg.addColorStop(1, 'rgba(4,7,10,0)');
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * dist, cy + Math.sin(a) * dist, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Punch subtle sunlit dappled holes (木漏れ日) using destination-out
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    const holeCount = season === 'summer' ? 42 : season === 'spring' ? 64 : 56;
+    for (let h = 0; h < holeCount; h++) {
+      const a = rng() * Math.PI * 2;
+      const dist = Math.pow(rng(), 0.7) * 185;
+      const hr = 6 + rng() * (season === 'summer' ? 14 : 20);
+      const hg = ctx.createRadialGradient(
+        cx + Math.cos(a) * dist,
+        cy + Math.sin(a) * dist,
+        0,
+        cx + Math.cos(a) * dist,
+        cy + Math.sin(a) * dist,
+        hr,
+      );
+      hg.addColorStop(0, 'rgba(0,0,0,0.62)');
+      hg.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = hg;
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * dist, cy + Math.sin(a) * dist, hr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   return configureTexture(c, true, anisotropy, 1, 1, THREE.ClampToEdgeWrapping);

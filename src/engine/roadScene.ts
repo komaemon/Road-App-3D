@@ -29,6 +29,8 @@ import {
   type SharedPropTextures,
   type SharedSignalLensTextures,
   type StreetLightRig,
+  type StreetTreeFoliageSets,
+  type StreetTreeRig,
   type VehicleSignalRig,
 } from './models';
 import {
@@ -53,6 +55,8 @@ import {
   buildStreetLampOpticTexture,
   buildTactileBlockTexture,
   buildTireTrackTexture,
+  buildTreeDappledShadowTexture,
+  buildTreePitSoilTexture,
   buildWinterBranchTexture,
   type AsphaltTextureSet,
   type SidewalkTextureSet,
@@ -258,9 +262,19 @@ export class RoadDisplayEngine {
   private markingsTex: THREE.CanvasTexture | null = null;
   private crosswalkTex: THREE.CanvasTexture | null = null;
   private signalLensTextures: SharedSignalLensTextures & { dispose: () => void };
-  private barkTexSet: { albedo: THREE.CanvasTexture; normal: THREE.CanvasTexture; dispose: () => void };
+  private barkTexSet: {
+    albedo: THREE.CanvasTexture;
+    normal: THREE.CanvasTexture;
+    roughness: THREE.CanvasTexture;
+    dispose: () => void;
+  };
   private foliageCardTex: THREE.CanvasTexture | null = null;
+  private foliageSets: StreetTreeFoliageSets | null = null;
+  private foliageDisposables: THREE.CanvasTexture[] = [];
   private winterCardTex: THREE.CanvasTexture | null = null;
+  private winterCardList: THREE.CanvasTexture[] = [];
+  private treePitSoilTex: THREE.CanvasTexture | null = null;
+  private treeDappledShadowTex: THREE.CanvasTexture | null = null;
   private planterCardTex: THREE.CanvasTexture | null = null;
   private housingMetalTexSet!: { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture; dispose: () => void };
   private galvanizedTexSet!: {
@@ -318,6 +332,7 @@ export class RoadDisplayEngine {
   private vehicleSignals: VehicleSignalRig[] = [];
   private pedSignals: PedSignalRig[] = [];
   private streetLights: StreetLightRig[] = [];
+  private streetTrees: StreetTreeRig[] = [];
   private streetLightSpots: THREE.SpotLight[] = [];
   private streetLightSpotIds: number[] = [-1, -1, -1, -1, -1, -1];
   private streetLightSpotDists: number[] = [0, 0, 0, 0, 0, 0];
@@ -370,8 +385,8 @@ export class RoadDisplayEngine {
   private isDisposed = false;
   private lastTime = 0;
   private resizeObserver: ResizeObserver;
-  private pmremGenerator: THREE.PMREMGenerator;
-  private envRT: THREE.WebGLRenderTarget;
+  private pmremGenerator?: THREE.PMREMGenerator;
+  private envRT?: THREE.WebGLRenderTarget;
 
   // Pointer pan/zoom state
   private activePointers = new Map<number, { x: number; y: number }>();
@@ -431,9 +446,13 @@ export class RoadDisplayEngine {
     this.scene.fog = new THREE.FogExp2(0x232c36, 0.011);
 
     // Zero-dependency procedural studio environment for metallic & wet reflections
-    this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-    this.envRT = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
-    this.scene.environment = this.envRT.texture;
+    try {
+      this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+      this.envRT = this.pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+      this.scene.environment = this.envRT.texture;
+    } catch (err) {
+      console.error('PMREM environment generation failed, continuing without envMap:', err);
+    }
 
     this.camera = new THREE.PerspectiveCamera(40, w / h, 0.25, 460);
 
@@ -557,19 +576,28 @@ export class RoadDisplayEngine {
     preloadExternalTextures(this.anisotropy, (statuses) => {
       this.customStatuses = statuses;
       this.onTextureStatus?.(statuses);
-    }).then((loaded) => {
-      if (this.isDisposed) {
-        loaded.dispose();
-        return;
-      }
-      this.externalTex = loaded;
-      this.prevAsphaltKey = '';
-      this.prevSidewalkKey = '';
-      this.prevLayoutKey = '';
-      this.prevPedTexKey = '';
-      this.syncTexturesAndLayout();
-      this.syncPedestrians();
-    });
+    })
+      .then((loaded) => {
+        if (this.isDisposed) {
+          loaded.dispose();
+          return;
+        }
+        try {
+          this.externalTex = loaded;
+          this.prevAsphaltKey = '';
+          this.prevSidewalkKey = '';
+          this.prevLayoutKey = '';
+          this.prevPedTexKey = '';
+          this.syncTexturesAndLayout();
+          this.updateLightingProps();
+          this.syncPedestrians();
+        } catch (err) {
+          console.error('Failed to apply preloaded external textures:', err);
+        }
+      })
+      .catch((err) => {
+        console.error('External texture preload failed, using procedural fallback:', err);
+      });
 
     this.bindEvents();
 
@@ -577,7 +605,11 @@ export class RoadDisplayEngine {
     this.resizeObserver.observe(container);
 
     if (!this.isSoftwareGl) {
-      this.renderer.compile(this.scene, this.camera);
+      try {
+        this.renderer.compile(this.scene, this.camera);
+      } catch (err) {
+        console.error('Initial shader precompile skipped:', err);
+      }
     }
 
     this.lastTime = performance.now();
@@ -1543,6 +1575,8 @@ export class RoadDisplayEngine {
       c.treeScale.toFixed(2),
       c.treeOffset.toFixed(2),
       c.treeSpacing.toFixed(2),
+      c.treeBranchDensity.toFixed(2),
+      c.treeFoliageDensity.toFixed(2),
       c.plantersEnabled,
       c.flowerPalette,
       c.planterStyle,
@@ -1642,6 +1676,7 @@ export class RoadDisplayEngine {
     this.pedSignals = [];
     this.streetLights.forEach((s) => s.dispose());
     this.streetLights = [];
+    this.streetTrees = [];
     this.propDisposers.forEach((fn) => fn());
     this.propDisposers = [];
 
@@ -1679,17 +1714,41 @@ export class RoadDisplayEngine {
     const pScale = c.propScale * guideFactor;
     const wetness = c.weather === 'rain' ? Math.max(0.5, c.precipitation) : c.wetnessOverride;
 
-    // Refresh shared botanical alpha-card textures for current season / palette / moisture / snow
+    // Refresh multi-variant 3-layer botanical alpha cards for current season / moisture / snow
+    this.foliageDisposables.forEach((t) => t.dispose());
+    this.foliageDisposables = [];
     this.foliageCardTex?.dispose();
-    this.foliageCardTex =
-      c.season !== 'winter'
-        ? buildFoliageClusterTexture(c.season, 3031, c.snowAmount, this.anisotropy)
-        : null;
+    this.foliageCardTex = null;
+    this.foliageSets = null;
     this.winterCardTex?.dispose();
-    this.winterCardTex =
-      c.season === 'winter'
-        ? buildWinterBranchTexture(c.snowAmount, this.anisotropy)
-        : null;
+    this.winterCardTex = null;
+    this.winterCardList.forEach((t) => t.dispose());
+    this.winterCardList = [];
+    this.treePitSoilTex?.dispose();
+    this.treePitSoilTex = null;
+    this.treeDappledShadowTex?.dispose();
+    this.treeDappledShadowTex = null;
+
+    if (c.season !== 'winter') {
+      const innerA = buildFoliageClusterTexture(c.season, 3031, c.snowAmount, this.anisotropy, 'inner');
+      const innerB = buildFoliageClusterTexture(c.season, 3119, c.snowAmount, this.anisotropy, 'inner');
+      const midA = buildFoliageClusterTexture(c.season, 3251, c.snowAmount, this.anisotropy, 'mid');
+      const midB = buildFoliageClusterTexture(c.season, 3373, c.snowAmount, this.anisotropy, 'mid');
+      const outerA = buildFoliageClusterTexture(c.season, 3499, c.snowAmount, this.anisotropy, 'outer');
+      const outerB = buildFoliageClusterTexture(c.season, 3623, c.snowAmount, this.anisotropy, 'outer');
+      this.foliageSets = {
+        inner: [innerA, innerB],
+        mid: [midA, midB],
+        outer: [outerA, outerB],
+      };
+      this.foliageDisposables.push(innerA, innerB, midA, midB, outerA, outerB);
+    } else {
+      const wA = buildWinterBranchTexture(c.snowAmount, this.anisotropy, 71042);
+      const wB = buildWinterBranchTexture(c.snowAmount, this.anisotropy, 72893);
+      this.winterCardList = [wA, wB];
+    }
+    this.treePitSoilTex = buildTreePitSoilTexture(c.season, c.snowAmount, wetness, this.anisotropy);
+    this.treeDappledShadowTex = buildTreeDappledShadowTexture(c.season, this.anisotropy);
     this.planterCardTex?.dispose();
     this.planterCardTex = buildPlanterFoliageCardTexture(
       c.flowerPalette,
@@ -2054,6 +2113,12 @@ export class RoadDisplayEngine {
     const treeCount = Math.max(8, Math.round(minRingSpan / effTreeSpacing));
     this.treeTotalSpan = treeCount * effTreeSpacing;
     const treeStaggerNorth = effTreeSpacing * 0.32;
+    const extBark = c.customTexturesEnabled ? this.externalTex?.propTextures?.barkAlbedo : undefined;
+    const barkAssets = {
+      albedo: extBark || this.barkTexSet.albedo,
+      normal: this.barkTexSet.normal,
+      roughness: this.barkTexSet.roughness,
+    };
     if (c.treesEnabled) {
       for (let i = 0; i < treeCount; i++) {
         const baseX = (i - treeCount * 0.5) * effTreeSpacing + effTreeSpacing * 0.5;
@@ -2061,22 +2126,36 @@ export class RoadDisplayEngine {
         slot.position.x = baseX;
         for (const side of [-1, 1] as const) {
           const localX = side < 0 ? treeStaggerNorth : 0;
-          const ts = c.treeScale * pScale * (0.93 + ((i + (side > 0 ? 0 : 1)) % 2) * 0.1);
-          const tree = createStreetTree(
-            c.season,
-            c.snowAmount,
-            1000 + i * 31 + (side > 0 ? 7 : 0),
-            {
-              bark: this.barkTexSet,
-              foliageCard: this.foliageCardTex || undefined,
-              winterCard: this.winterCardTex || undefined,
-              glowTex: this.glowTex,
-            },
-          );
+          const ts = c.treeScale * pScale * (0.91 + ((i * 7 + (side > 0 ? 1 : 3)) % 5) * 0.042);
+          let tree: StreetTreeRig;
+          try {
+            tree = createStreetTree(
+              c.season,
+              c.snowAmount,
+              1000 + i * 37 + (side > 0 ? 7 : 19),
+              {
+                bark: barkAssets,
+                foliageSets: this.foliageSets || undefined,
+                winterCards: this.winterCardList,
+                pitSoil: this.treePitSoilTex || undefined,
+                dappledShadow: this.treeDappledShadowTex || undefined,
+                glowTex: this.glowTex,
+              },
+              {
+                branchDensity: c.treeBranchDensity,
+                foliageDensity: c.treeFoliageDensity,
+                wetness,
+              },
+            );
+          } catch (err) {
+            console.error('Street tree creation failed:', err);
+            continue;
+          }
           tree.group.scale.setScalar(ts);
           tree.group.position.set(localX, 0.14, side * treeZ);
           this.disableFrustumCulling(tree.group);
           slot.add(tree.group);
+          this.streetTrees.push(tree);
           this.propDisposers.push(tree.dispose);
 
           const ox = baseX + localX;
@@ -2222,6 +2301,11 @@ export class RoadDisplayEngine {
     const wetness = Math.max(wetFromWeather, c.wetnessOverride);
     const power = c.nightStreetLights ? THREE.MathUtils.clamp(c.streetLightIntensity, 0, 3.0) : 0;
     this.streetLights.forEach((sl) => sl.setLit(c.nightStreetLights, power, nightMix, wetness));
+    const weatherDim = c.weather === 'rain' ? 0.55 : c.weather === 'cloudy' ? 0.65 : c.weather === 'snow' ? 0.72 : 1.0;
+    const worldLightMul = mb <= 0 ? 0 : Math.min(2.2, Math.pow(mb, 1.1));
+    const sunPower = (c.sunIntensity * weatherDim * worldLightMul) / 1.38;
+    const sunHex = kelvinToHex(c.sunTempK);
+    this.streetTrees.forEach((tr) => tr.setLighting(sunPower, nightMix, wetness, sunHex));
     this.syncStreetLightSpotPool();
   }
 
@@ -2415,7 +2499,13 @@ export class RoadDisplayEngine {
       const idx = this.pedestrians.length;
       const side: 1 | -1 = Math.random() > 0.5 ? 1 : -1;
       const slot = this.assignWaitSlot(idx, side, walkHalfX);
-      const rig = createPedestrian(5100 + idx * 73 + Math.floor(Math.random() * 9), this.glowTex, isRain, propTex);
+      let rig: PedestrianRig;
+      try {
+        rig = createPedestrian(5100 + idx * 73 + Math.floor(Math.random() * 9), this.glowTex, isRain, propTex);
+      } catch (err) {
+        console.error('Pedestrian spawn failed:', err);
+        break;
+      }
       rig.group.scale.setScalar(guideFactor * 0.96);
       rig.setWeatherSurface?.(wetness, this.config.snowAmount);
 
@@ -3556,8 +3646,14 @@ export class RoadDisplayEngine {
     this.crosswalkTex?.dispose();
     this.signalLensTextures.dispose();
     this.barkTexSet.dispose();
+    this.foliageDisposables.forEach((t) => t.dispose());
+    this.foliageDisposables = [];
     this.foliageCardTex?.dispose();
     this.winterCardTex?.dispose();
+    this.winterCardList.forEach((t) => t.dispose());
+    this.winterCardList = [];
+    this.treePitSoilTex?.dispose();
+    this.treeDappledShadowTex?.dispose();
     this.planterCardTex?.dispose();
     this.housingMetalTexSet.dispose();
     this.galvanizedTexSet.dispose();
@@ -3572,8 +3668,8 @@ export class RoadDisplayEngine {
     this.rubberTrackTex.dispose();
     this.rutTrackTex.dispose();
 
-    this.envRT.dispose();
-    this.pmremGenerator.dispose();
+    this.envRT?.dispose();
+    this.pmremGenerator?.dispose();
     this.renderer.dispose();
     if (dom.parentNode) dom.parentNode.removeChild(dom);
   }
