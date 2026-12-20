@@ -1,0 +1,21 @@
+{
+  "id": "/",
+  "name": "Road Display 3D v0.5",
+  "short_name": "RoadDisp3D",
+  "version": "0.5",
+  "description": "ミニカーやスケールモデル展示用の3D道路ディスプレイ（PBR路面・信号機・天候・積雪・路外設備）。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "theme_color": "#101418",
+  "background_color": "#0e1217",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
